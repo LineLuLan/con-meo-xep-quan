@@ -34,10 +34,10 @@ def run(tag, file, counts, jobs, args):
             cmd = ["./hpfn"] + [a.replace("{in}", str(src)).replace("{out2}", str(out / f"{tag}.2.json")).replace("{out}", str(out / f"{tag}.json")) for a in shlex.split(part) if not a.startswith("HPFN_")]
             env = dict(a.split("=", 1) for a in shlex.split(part) if a.startswith("HPFN_"))
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=6000, env={**os.environ, "HPFN_DEBUG": "1", "RAYON_NUM_THREADS": str(jobs), **env})
-            so += r.stdout; se += r.stderr
+            so += r.stdout; se += "".join(x for x in r.stderr.splitlines(True) if not x.startswith("trace "))
             if r.returncode:
                 break
-        row = dict(rc=r.returncode, stdout=so[-3000:], stderr=se[-6000:])
+        row = dict(rc=r.returncode, stdout=so[-3000:], stderr=se[-12000:])
     except Exception as e:
         row = dict(rc=-1, stdout="", stderr=repr(e))
     row = dict(tag=tag, secs=round(time.time() - t, 1), **row)
