@@ -31,14 +31,15 @@ jobs:
         uses: actions/cache@v6
         with:
           path: hpfn
-          key: hpfn-${{ hashFiles('src/**', 'vendor/**', 'Cargo.toml', 'Cargo.lock') }}
+          key: hpfn-musl-${{ hashFiles('src/**', 'vendor/**', 'Cargo.toml', 'Cargo.lock') }}
       - if: steps.bin.outputs.cache-hit != 'true'
         env:
           RUSTFLAGS: -C target-cpu=x86-64-v3
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
         run: |
-          rustup toolchain install nightly-2026-12-16 --profile minimal
-          cargo +nightly-2026-12-16 build --release --locked --bin hpfn --features simd
-          cp target/release/hpfn hpfn
+          rustup toolchain install nightly-2026-12-16 --profile minimal --target x86_64-unknown-linux-musl
+          cargo +nightly-2026-12-16 build --release --locked --bin hpfn --features simd --target x86_64-unknown-linux-musl
+          cp target/x86_64-unknown-linux-musl/release/hpfn hpfn
       - uses: actions/upload-artifact@v7
         with:
           name: bin
