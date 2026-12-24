@@ -192,6 +192,7 @@ struct End<'a> {
     inst: &'a Instance,
     demand: &'a [usize],
     period: f64,
+    solve_deadline: Option<Instant>,
 }
 
 impl End<'_> {
@@ -203,6 +204,12 @@ impl End<'_> {
         start: Instant,
         end: Instant,
     ) -> Result<(f64, Solution), String> {
+        if self
+            .solve_deadline
+            .is_some_and(|cutoff| Instant::now() >= cutoff)
+        {
+            return Err("weave deadline reached".into());
+        }
         let inst = self.inst;
         let floor = (-extent(inst, first).0).max(0.);
         if self.demand.iter().all(|&n| n == 0) {
@@ -231,9 +238,18 @@ impl End<'_> {
             )
         };
         let pattern = pattern.then(|| {
+            // A jammed f64 cell can be closer than the f32 optimizer's
+            // separation. For solve, start one clearance farther from
+            // the cut so the outer wall doesn't trap the free end against
+            // the frozen middle. Standalone starts retain their exact poses.
+            let slack = if self.solve_deadline.is_some() {
+                job.min_sep
+            } else {
+                0.
+            };
             pattern_images(inst, first, self.period, self.demand)
                 .iter()
-                .map(|p| convert(p, p.tx))
+                .map(|p| convert(p, p.tx - slack))
                 .collect()
         });
         // Sample centres reach D past the cut, vertices at most 2D.
@@ -339,12 +355,12 @@ fn pairs(groups: &mut [Group], middle: f64) -> Vec<(usize, &Candidate, &Candidat
     pairs
 }
 
-struct Sheet {
+pub(crate) struct Sheet {
     lane: usize,
-    left: f64,
-    right: f64,
-    length: f64,
-    solution: Solution,
+    pub(crate) left: f64,
+    pub(crate) right: f64,
+    pub(crate) length: f64,
+    pub(crate) solution: Solution,
 }
 
 fn rank(sheets: &mut [Sheet]) {
@@ -513,6 +529,34 @@ pub fn search_from(
     let stop = start.checked_add(budget).ok_or("--secs out of range")?;
     stop.checked_add(extra)
         .ok_or("--squeeze-secs out of range")?;
+    let (middle, sheets) = sheets_from(inst, cell, opts, start, stop, None)?;
+    let mut out = Outcome {
+        middle,
+        lengths: sheets.first().map(|s| [s.length, s.left, s.right]),
+        ..Default::default()
+    };
+    finish(
+        inst,
+        &sheets,
+        opts,
+        Instant::now().min(stop) + extra,
+        &mut out,
+    );
+    Ok(out)
+}
+
+// Solve owns validation and squeeze scheduling. Return the ranked layouts
+// before the standalone command spends its independent squeeze allowance.
+pub(crate) fn sheets_from(
+    inst: &Instance,
+    cell: &Solution,
+    opts: &Options,
+    start: Instant,
+    stop: Instant,
+    deadline: Option<Instant>,
+) -> Result<(u32, Vec<Sheet>), String> {
+    let budget = stop.saturating_duration_since(start);
+    let expired = || deadline.is_some_and(|end| Instant::now() >= end);
     for (name, x) in [("end-mm", opts.end_mm), ("squeeze-max", opts.squeeze_max)] {
         if !x.is_finite() || x < 0. {
             return Err(format!("--{name} must be finite and nonnegative"));
@@ -542,11 +586,13 @@ pub fn search_from(
                 inst,
                 demand: &demand[0],
                 period: opts.period,
+                solve_deadline: deadline,
             },
             End {
                 inst: &turned,
                 demand: &demand[1],
                 period: opts.period,
+                solve_deadline: deadline,
             },
         ],
         cell,
@@ -555,7 +601,7 @@ pub fn search_from(
         start,
         budget,
     };
-    let debug = std::env::var("HPFN_DEBUG").as_deref() == Ok("1");
+    let debug = deadline.is_none() && std::env::var("HPFN_DEBUG").as_deref() == Ok("1");
     let middle_length = f64::from(middle / opts.sets) * opts.period;
     let mut cuts = vec![0.];
     if opts.cuts > 0 {
@@ -571,6 +617,7 @@ pub fn search_from(
         let plan = &plan;
         let mut seeds = Generator::seed_from_u64(opts.seed);
         let lanes: Vec<_> = (0..opts.threads)
+            .take_while(|_| !expired())
             .map(|lane| {
                 let mut rng = Generator::seed_from_u64(seeds.next_u64());
                 let job = assignment(lane, opts.cuts, opts.start);
@@ -588,7 +635,7 @@ pub fn search_from(
             .collect();
         let mut groups: Vec<Group> = (0..cuts.len()).map(|_| Group::default()).collect();
         for (lane, job, cut, handle) in lanes {
-            let result = handle.join().unwrap();
+            let Ok(result) = handle.join() else { continue };
             if debug {
                 let side = match job.side {
                     Side::Both => "both",
@@ -615,22 +662,11 @@ pub fn search_from(
     });
     let mut sheets: Vec<_> = pairs(&mut groups, middle_length)
         .into_iter()
+        .take_while(|_| !expired())
         .map(|(i, l, r)| plan.sheet(cuts[i], l, r))
         .collect();
     rank(&mut sheets);
-    let mut out = Outcome {
-        middle,
-        lengths: sheets.first().map(|s| [s.length, s.left, s.right]),
-        ..Default::default()
-    };
-    finish(
-        inst,
-        &sheets,
-        opts,
-        Instant::now().min(stop) + extra,
-        &mut out,
-    );
-    Ok(out)
+    Ok((middle, sheets))
 }
 
 #[cfg(test)]

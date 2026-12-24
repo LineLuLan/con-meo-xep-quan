@@ -9,6 +9,7 @@ use crate::{
     pitch, shelf,
     squeeze::{SqueezeOptions, SqueezeResult},
     validate::{Mode, repair, validate},
+    weave, wrap,
 };
 use sparrow::consts::{DEFAULT_COMPRESS_TIME_RATIO, DEFAULT_EXPLORE_TIME_RATIO};
 use std::{
@@ -141,6 +142,12 @@ pub struct Options {
     #[arg(long, value_name = "auto|N", default_value_t = Options::default().symmetric_cells,
           value_parser = parse_symmetric_cells)]
     pub symmetric_cells: SymmetricCells,
+    /// Seconds for symmetric wrap patterns and full sheets. Zero skips this stage.
+    #[arg(long, value_name = "S", default_value_t = Options::default().weave_secs)]
+    pub weave_secs: f64,
+    /// Fraction of the weave budget for pattern search (strictly between 0 and 1).
+    #[arg(long, value_name = "F", default_value_t = Options::default().weave_share)]
+    pub weave_share: f64,
     /// Tiles per size (1 to 4).
     #[arg(long, value_name = "K", default_value_t = Options::default().tile_keep,
           value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=4))]
@@ -226,6 +233,8 @@ impl Default for Options {
             cell_budget: None,
             cell_seeds: 1,
             symmetric_cells: SymmetricCells::Fixed(0),
+            weave_secs: 0.,
+            weave_share: 0.5,
             tile_keep: 1,
             tile_unit: TileUnit::Auto,
             cell_angles: Angles::Continuous,
@@ -1357,10 +1366,156 @@ fn round_sizes(
     Vec::new()
 }
 
+fn weave_target(l: f64, period: f64, n: usize, limit: usize, max: f64) -> Option<usize> {
+    let pitch = period / 2.;
+    let target = (((l - 60.) / pitch).floor() as usize).clamp(n + 1, limit);
+    (target as f64 * pitch <= l * (1. + max)).then_some(target)
+}
+
+fn weave_patterns(
+    threads: usize,
+    end: Instant,
+    run: impl Fn(u64) -> Result<wrap::Outcome, String> + Sync,
+) -> Vec<wrap::Outcome> {
+    thread::scope(|scope| {
+        let run = &run;
+        let handles: Vec<_> = (0..threads)
+            .take_while(|_| Instant::now() < end)
+            .map(|lane| scope.spawn(move || run(6000 + lane as u64)))
+            .collect();
+        // Join in lane order. Stable sorting preserves that order on ties.
+        let mut patterns: Vec<_> = handles
+            .into_iter()
+            .filter_map(|h| h.join().ok()?.ok())
+            .collect();
+        patterns.sort_by(|a, b| a.jam_period.total_cmp(&b.jam_period));
+        patterns
+    })
+}
+
+#[derive(Default)]
+struct WeaveResult {
+    winner: Option<(usize, Solution)>,
+    extras: BTreeMap<usize, Vec<(f64, Solution)>>,
+}
+
+// Keep all speculative layouts private until the scoped lanes have joined.
+// Only a strict, full-target hit can win. Yield per second still needs host trials.
+impl WeaveResult {
+    fn search(
+        inst: &Instance,
+        opts: &Options,
+        n: usize,
+        limit: usize,
+        start: Instant,
+        end: Instant,
+        deadline: Instant,
+    ) -> Self {
+        let mut result = Self::default();
+        let debug = std::env::var_os("HPFN_DEBUG").is_some();
+        let threads = opts.threads;
+        let secs = (opts.weave_secs * opts.weave_share).min((end - start).as_secs_f64());
+        let patterns = weave_patterns(threads, end, |seed| {
+            wrap::search_until(inst, 2, secs, seed, true, start, Some(deadline))
+        });
+        let ok = patterns.len();
+        if debug {
+            let period = |i| {
+                patterns
+                    .get(i)
+                    .map_or(f64::NAN, |p: &wrap::Outcome| p.jam_period)
+            };
+            let median = if ok == 0 {
+                f64::NAN
+            } else {
+                period((ok - 1) / 2).midpoint(period(ok / 2))
+            };
+            eprintln!(
+                "hpfn-debug: weave patterns lanes={threads} ok={ok} best={} median={median} secs={:.3}",
+                period(0),
+                start.elapsed().as_secs_f64()
+            );
+        }
+        let Some(pattern) = patterns.into_iter().next() else {
+            return result;
+        };
+        let period = pattern.jam_period;
+        let Some(target) = weave_target(inst.l, period, n, limit, opts.squeeze_max) else {
+            if debug {
+                eprintln!("hpfn-debug: weave skip reason=pattern-too-long");
+            }
+            return result;
+        };
+        let sheet_budget = end.saturating_duration_since(Instant::now());
+        for (attempt, t) in [target, n + 1].into_iter().enumerate() {
+            let now = Instant::now();
+            let left = end.saturating_duration_since(now);
+            if left.is_zero() || (attempt == 1 && (target == t || left < sheet_budget / 3)) {
+                break;
+            }
+            let options = weave::Options {
+                period,
+                sets: 2,
+                target: t as u32,
+                secs: left.as_secs_f64(),
+                threads,
+                start: weave::Start::Pattern,
+                cuts: match threads {
+                    1 => 0,
+                    2..=7 => 1,
+                    _ => 2,
+                },
+                seed: StripJob::default().seed,
+                end_mm: 220.,
+                squeeze_max: opts.squeeze_max,
+                squeeze_secs: 0.,
+            };
+            let (_, sheets) =
+                weave::sheets_from(inst, &pattern.solution, &options, now, end, Some(deadline))
+                    .unwrap_or_default();
+            let [length, left, right] = sheets
+                .first()
+                .map_or([f64::NAN; 3], |s| [s.length, s.left, s.right]);
+            for sheet in sheets {
+                if Instant::now() >= deadline {
+                    return result;
+                }
+                if sheet.length <= inst.l {
+                    if result.winner.is_none()
+                        && let Ok(hit) = checked(inst, sheet.solution)
+                        && hit.0 == t
+                    {
+                        result.winner = Some(hit);
+                    }
+                } else if sheet.length <= inst.l * (1. + opts.squeeze_max) {
+                    let extras = result.extras.entry(t).or_default();
+                    extras.push((sheet.length, sheet.solution));
+                    if extras.len() == 3 {
+                        break;
+                    }
+                }
+            }
+            let fits = result.winner.is_some();
+            if debug {
+                let extra = result.extras.get(&t).map_or(0, Vec::len);
+                eprintln!(
+                    "hpfn-debug: weave sheet target={t} length={length} left={left} right={right} fits={fits} extra={extra} secs={:.3}",
+                    now.elapsed().as_secs_f64()
+                );
+            }
+            if fits {
+                break;
+            }
+        }
+        result
+    }
+}
+
 struct Search<'a> {
     inst: Arc<Instance>,
     opts: &'a Options,
     cells: Arc<Cells>,
+    extra_starts: BTreeMap<usize, Vec<(f64, Solution)>>,
     jammed_starts: BTreeSet<(usize, String)>,
     squeeze_job: SqueezeJob,
     engine: Engine,
@@ -2224,6 +2379,60 @@ impl Search<'_> {
         Ok(())
     }
 
+    fn weave_skip(&self, n: usize, limit: usize) -> Option<&'static str> {
+        if self.opts.weave_secs == 0. {
+            Some("disabled")
+        } else if self.opts.strategy == Strategy::A {
+            Some("strategy-a")
+        } else if self.stopped() {
+            Some("stopped")
+        } else if n >= limit {
+            Some("limit")
+        } else if self.inst.has_limits() {
+            Some("rotation-limits")
+        } else if self.opts.cell_angles != Angles::Continuous {
+            Some("cell-angles")
+        } else {
+            None
+        }
+    }
+
+    fn weave(&mut self, best: &BestStore) {
+        let start = Instant::now();
+        let n = best.0.lock().unwrap().n;
+        let limit = self.inst.n_max().min(PLAN_CAP);
+        if let Some(reason) = self.weave_skip(n, limit) {
+            if self.opts.weave_secs > 0. && std::env::var_os("HPFN_DEBUG").is_some() {
+                eprintln!("hpfn-debug: weave skip reason={reason}");
+            }
+            return;
+        }
+        self.opts.publish("weave", n);
+        let inst = self.inst.clone();
+        let opts = self.opts.clone();
+        let end = Duration::try_from_secs_f64(opts.weave_secs)
+            .ok()
+            .and_then(|budget| start.checked_add(budget))
+            .unwrap_or(self.stop)
+            .min(self.stop);
+        let deadline = end
+            .checked_add(Duration::from_secs(3))
+            .unwrap_or(self.stop)
+            .min(self.stop);
+        // Bound even non-cancellable certification. A late worker owns no store
+        // reference and cannot publish after the cutoff or overlap a new race.
+        let Some(result) = before(deadline, &self.live_lanes, move || {
+            WeaveResult::search(&inst, &opts, n, limit, start, end, deadline)
+        }) else {
+            self.cancel.store(true, Ordering::Release);
+            return;
+        };
+        self.extra_starts = result.extras;
+        if let Some(hit) = result.winner {
+            best.offer("weave", hit);
+        }
+    }
+
     fn offer_squeeze(
         &self,
         best: &BestStore,
@@ -2257,6 +2466,7 @@ impl Search<'_> {
         let cells = self.cells.clone();
         let limit = self.opts.squeeze_starts;
         let max = self.opts.squeeze_max;
+        let extras = self.extra_starts.get(&target).cloned().unwrap_or_default();
         // A single pitch DP or layout emission can outlast the budget.
         let Some(starts) = before(end, &self.live_lanes, move || {
             let mut starts = Vec::new();
@@ -2266,21 +2476,35 @@ impl Search<'_> {
                 }
                 let sol = cells.materialize(&inst, &plan);
                 let len = extent(&inst, &sol).1;
-                if starts.len() == limit {
+                if extras.is_empty() && starts.len() == limit {
                     break;
                 }
                 if starts
                     .iter()
-                    .any(|s: &(f64, Solution, _)| (s.0 - len).abs() < SAME_START_MM)
+                    .any(|s: &(f64, Solution, _, bool)| (s.0 - len).abs() < SAME_START_MM)
                 {
                     continue;
                 }
-                if starts.is_empty() || len <= inst.l || (len - inst.l) / len <= max {
+                if (starts.is_empty() && extras.is_empty())
+                    || len <= inst.l
+                    || (len - inst.l) / len <= max
+                {
                     let key = (target, emit(&inst, &sol));
-                    starts.push((len, sol, key));
+                    starts.push((len, sol, key, false));
                 }
             }
-            if starts.len() > 1 {
+            if !extras.is_empty() {
+                for (len, sol) in extras {
+                    if (len - inst.l) / len <= max {
+                        let key = (target, emit(&inst, &sol));
+                        starts.push((len, sol, key, true));
+                    }
+                }
+                // Stable sort leaves tilings first on ties. Do not collapse a
+                // different sheet just because its length matches a tiling.
+                starts.sort_by(|a, b| a.0.total_cmp(&b.0));
+                starts.truncate(limit);
+            } else if starts.len() > 1 {
                 starts[1..].sort_by(|a, b| a.0.total_cmp(&b.0));
             }
             starts
@@ -2289,12 +2513,13 @@ impl Search<'_> {
         };
         if debug {
             let lengths: Vec<_> = starts.iter().map(|s| s.0).collect();
+            let suffix = self.squeeze_debug_extra(starts.iter().filter(|s| s.3).count());
             eprintln!(
-                "hpfn-debug: squeeze target={target} starts={} lengths={lengths:?}",
+                "hpfn-debug: squeeze target={target} starts={} lengths={lengths:?}{suffix}",
                 starts.len()
             );
         }
-        let Some((len, warm, _)) = starts.first() else {
+        let Some((len, warm, _, _)) = starts.first() else {
             return SqueezeTarget::Stopped;
         };
         if *len <= self.inst.l {
@@ -2408,6 +2633,14 @@ impl Search<'_> {
         }
     }
 
+    fn squeeze_debug_extra(&self, count: usize) -> String {
+        if self.opts.weave_secs > 0. {
+            format!(" extra={count}")
+        } else {
+            String::new()
+        }
+    }
+
     // On in the contest preset since 2026-12-18. Share the cached plan across lanes,
     // but drain every sibling before building a plan for the next count.
     fn squeeze(&mut self, best: &BestStore, budget: Duration) -> Option<usize> {
@@ -2428,7 +2661,13 @@ impl Search<'_> {
             let cancel = Arc::new(AtomicBool::new(false));
             *self.attempt.lock().unwrap() = cancel.clone();
             let target = n + 1;
-            if self.opts.squeeze_starts > 1 || self.opts.tile_keep > 1 {
+            if self.opts.squeeze_starts > 1
+                || self.opts.tile_keep > 1
+                || self
+                    .extra_starts
+                    .get(&target)
+                    .is_some_and(|v| !v.is_empty())
+            {
                 match self.squeeze_target(best, target, end, cancel, debug) {
                     SqueezeTarget::Won => continue,
                     SqueezeTarget::Jammed => failed = Some(target),
@@ -2439,7 +2678,8 @@ impl Search<'_> {
             let Some(warm) = self.cells.warm_tiling(&self.inst, target) else {
                 if debug {
                     eprintln!(
-                        "hpfn-debug: squeeze skip target={target} reason=no-plan ratio=NaN starts=0 lengths=[]"
+                        "hpfn-debug: squeeze skip target={target} reason=no-plan ratio=NaN starts=0 lengths=[]{}",
+                        self.squeeze_debug_extra(0)
                     );
                 }
                 break;
@@ -2450,7 +2690,8 @@ impl Search<'_> {
             if need > 0. && ratio > self.opts.squeeze_max {
                 if debug {
                     eprintln!(
-                        "hpfn-debug: squeeze skip target={target} reason=too-long ratio={ratio} starts=1 lengths=[{len}]"
+                        "hpfn-debug: squeeze skip target={target} reason=too-long ratio={ratio} starts=1 lengths=[{len}]{}",
+                        self.squeeze_debug_extra(0)
                     );
                 }
                 break;
@@ -2462,7 +2703,8 @@ impl Search<'_> {
             let lanes = if need > 0. { lanes } else { 0 };
             if debug {
                 eprintln!(
-                    "hpfn-debug: squeeze round={round} target={target} len={len} need={need} ratio={ratio} lanes={lanes} starts=1 lengths=[{len}]"
+                    "hpfn-debug: squeeze round={round} target={target} len={len} need={need} ratio={ratio} lanes={lanes} starts=1 lengths=[{len}]{}",
+                    self.squeeze_debug_extra(0)
                 );
             }
             if need <= 0. {
@@ -2733,6 +2975,12 @@ fn run(inst: &Instance, opts: &Options, start: Instant, engine: Engine) -> Resul
     if !opts.stall_secs.is_finite() || opts.stall_secs < 0. {
         return Err("stall-secs must be finite and nonnegative".into());
     }
+    if !opts.weave_secs.is_finite() || opts.weave_secs < 0. {
+        return Err("weave-secs must be finite and nonnegative".into());
+    }
+    if !(opts.weave_share > 0. && opts.weave_share < 1.) {
+        return Err("weave-share must be in (0, 1)".into());
+    }
     if let Some(secs) = opts.cell_budget {
         if secs <= 0. {
             return Err("invalid time: cell-budget must be positive".into());
@@ -2777,6 +3025,7 @@ fn run(inst: &Instance, opts: &Options, start: Instant, engine: Engine) -> Resul
         inst: Arc::new(inst.clone()),
         opts,
         cells: Arc::new(Cells::default()),
+        extra_starts: BTreeMap::new(),
         jammed_starts: BTreeSet::new(),
         squeeze_job: crate::squeeze::squeeze,
         engine,
@@ -2812,6 +3061,9 @@ fn run(inst: &Instance, opts: &Options, start: Instant, engine: Engine) -> Resul
         }
         best.mark("cells_end");
     }
+    if opts.weave_secs > 0. {
+        search.weave(&best);
+    }
     if opts.shrink && opts.strategy != Strategy::A {
         search.shrink(&search.cells, &best)?;
         best.mark("shrink_end");
@@ -2844,7 +3096,10 @@ fn run(inst: &Instance, opts: &Options, start: Instant, engine: Engine) -> Resul
         && stop_reason != Some("stop_patience")
     {
         #[cfg(test)]
-        if opts.strategy == Strategy::Ab && opts.double > 0 && !search.stopped() {
+        if opts.strategy == Strategy::Ab
+            && (opts.double > 0 || opts.weave_secs > 0.)
+            && !search.stopped()
+        {
             // `before()` workers are counted too and may still be exiting after
             // sending their result; engine lanes would stay alive for seconds.
             let waited = Instant::now();
@@ -4839,6 +5094,230 @@ mod tests {
         assert_eq!(out.trace.last().unwrap().phase, "lattice_end");
     }
 
+    fn weave_fixture() -> Instance {
+        // Seven 290 mm boxes + six 1.01 mm gaps use 2036.06 mm. Eight need
+        // 2327.07. At a 45 degree join, 1.01 mm normal clearance costs
+        // sqrt(2)*1.01 horizontally. Eight interlocked pieces need only
+        // 290 + 7*251.43 = 2050.01 mm. floor((2085-60)/251.43) = 8.
+        parse_instance(
+            r#"{"L":2085,"W":40.1,"pieces":[{"id":"p","quantity":1,
+            "vertices":[[0,0],[250,0],[290,40],[40,40]]}]}"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn weave_beats_boxed_tiles_and_is_silent_when_off() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            opts: Options,
+        }
+        let inst = weave_fixture();
+        for (args, expected) in [
+            (vec!["solve"], 7),
+            (vec!["solve", "--weave-secs", "0"], 7),
+            (
+                vec!["solve", "--weave-secs", "1", "--weave-share", "0.5"],
+                8,
+            ),
+        ] {
+            let opts = Options {
+                max_k: 1,
+                cell_secs: 0.15,
+                threads: 2,
+                lane_workers: 1,
+                pitch: false,
+                race_secs: Some(0.),
+                ..Cli::try_parse_from(args).unwrap().opts
+            };
+            let out = solve(&inst, &opts).unwrap();
+            assert_eq!((out.b_n, out.final_n), (7, expected));
+            let r = validate(&inst, &emit(&inst, &out.solution), Mode::Strict).unwrap();
+            assert_eq!((r.ne, r.n_valid), (0, expected));
+            let phases: Vec<_> = out.trace.iter().map(|e| e.phase).collect();
+            if expected == 7 {
+                assert_eq!(phases, ["shelf", "cells", "cells_end"]);
+            } else {
+                assert_eq!(phases[3], "weave");
+            }
+            assert_eq!(out.live_lanes.count(), 0);
+        }
+    }
+
+    #[test]
+    fn weave_presets_and_invalid_options() {
+        for opts in [
+            Options::default(),
+            Options::contest(),
+            Options::timed(300.).unwrap(),
+        ] {
+            assert_eq!((opts.weave_secs, opts.weave_share), (0., 0.5));
+        }
+        for secs in [-1., f64::NAN, f64::INFINITY] {
+            let opts = Options {
+                weave_secs: secs,
+                ..Default::default()
+            };
+            assert!(
+                solve(&rectangles(), &opts)
+                    .unwrap_err()
+                    .contains("weave-secs")
+            );
+        }
+        for share in [-0.1, 0., 1., 1.1, f64::NAN, f64::INFINITY] {
+            let opts = Options {
+                weave_share: share,
+                ..Default::default()
+            };
+            assert!(
+                solve(&rectangles(), &opts)
+                    .unwrap_err()
+                    .contains("weave-share")
+            );
+        }
+    }
+
+    #[test]
+    fn weave_skip_reasons_preserve_the_incumbent() {
+        for reason in [
+            "disabled",
+            "strategy-a",
+            "stopped",
+            "limit",
+            "rotation-limits",
+            "cell-angles",
+        ] {
+            let mut inst = weave_fixture();
+            let mut opts = Options {
+                weave_secs: 1.,
+                ..Default::default()
+            };
+            match reason {
+                "disabled" => opts.weave_secs = 0.,
+                "strategy-a" => opts.strategy = Strategy::A,
+                "rotation-limits" => inst.set_rotation(0, crate::types::Rot::List(vec![0.])),
+                "cell-angles" => opts.cell_angles = Angles::Discrete(vec![0.]),
+                _ => {}
+            }
+            let mut search = double_search(&inst, &opts, solve_strip);
+            if reason == "stopped" {
+                search.stop = Instant::now();
+            }
+            let n = if reason == "limit" { inst.n_max() } else { 6 };
+            let best = BestStore::new(Instant::now(), n, Solution::default());
+            assert_eq!(search.weave_skip(n, inst.n_max()), Some(reason));
+            search.weave(&best);
+            assert_eq!(best.0.lock().unwrap().trace.len(), 1);
+            assert!(search.extra_starts.is_empty());
+            assert_eq!(search.live_lanes.count(), 0);
+        }
+    }
+
+    #[test]
+    fn weave_target_and_pattern_too_long() {
+        // P=200 gives 100 per set. Subtract 60 before flooring, then
+        // the incumbent and the plan cap take precedence in turn.
+        assert_eq!(weave_target(1050., 200., 6, 12, 0.02), Some(9));
+        assert_eq!(weave_target(1050., 200., 9, 12, 0.02), Some(10));
+        assert_eq!(weave_target(1050., 200., 6, 8, 0.02), Some(8));
+        // At 2% the last admissible length is 1020, not 1000/0.98.
+        assert_eq!(weave_target(1000., 204., 9, 12, 0.02), Some(10));
+        assert_eq!(weave_target(1000., 204.04, 9, 12, 0.02), None);
+    }
+
+    #[test]
+    fn weave_lanes_isolate_failures_and_break_period_ties_by_lane() {
+        let patterns = weave_patterns(5, Instant::now() + Duration::from_secs(5), |seed| {
+            let jam_period = match seed {
+                6000 => 201.,
+                6001 => return Err("no pattern".into()),
+                6002 => {
+                    thread::sleep(Duration::from_millis(10));
+                    200.
+                }
+                6003 => panic!("one failed lane"),
+                6004 => 200.,
+                _ => unreachable!(),
+            };
+            Ok(wrap::Outcome {
+                solution: Solution::default(),
+                period: 300.,
+                jam_period,
+                box_len: 310.,
+                density: 0.5,
+                evals: seed as usize,
+            })
+        });
+        assert_eq!(
+            patterns.iter().map(|p| p.evals).collect::<Vec<_>>(),
+            [6002, 6004, 6000]
+        );
+    }
+
+    #[test]
+    fn weave_sheet_reaches_squeeze_as_an_extra_start() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        let mut inst = weave_fixture();
+        // The eight-set sheet needs about 2050 mm including the end overhang.
+        // The periodic lower bound (8*251.43) still passes the pattern gate.
+        inst.l = 2045.;
+        let opts = Options {
+            weave_secs: 1.,
+            threads: 2,
+            ..Default::default()
+        };
+        let mut search = double_search(&inst, &opts, solve_strip);
+        let best = BestStore::new(Instant::now(), 7, Solution::default());
+        search.weave(&best);
+        let extras = &search.extra_starts[&8];
+        assert_eq!(extras.len(), 1);
+        assert!((2045.0..=2085.9).contains(&extras[0].0));
+        assert_eq!(extras[0].1.placements.len(), 8);
+        search.squeeze_job = |inst, sol, len, opts, _| {
+            if sol.placements.len() == 8 {
+                CALLS.fetch_add(1, Ordering::Relaxed);
+            }
+            crate::squeeze::squeeze(inst, sol, len, opts, &|| true)
+        };
+        search.squeeze(&best, Duration::from_secs(2));
+        assert_eq!(CALLS.load(Ordering::Relaxed), VARIANTS.len());
+        assert_eq!(best.0.lock().unwrap().n, 7);
+    }
+
+    #[test]
+    fn weave_deadline_and_race_drain() {
+        for (secs, deadline, race) in [(40., 0.6, false), (0.4, 5., true)] {
+            let opts = Options {
+                max_k: 1,
+                threads: 2,
+                pitch: false,
+                weave_secs: secs,
+                deadline,
+                race_secs: Some(0.1),
+                ..Default::default()
+            };
+            let mut inst = weave_fixture();
+            inst.l = 2300.; // area bound 9, weave targets 8, race still has work.
+            let start = Instant::now();
+            let out = run(
+                &inst,
+                &opts,
+                start,
+                |_, _| Err("no tile or race win".into()),
+            )
+            .unwrap();
+            assert!(start.elapsed().as_secs_f64() <= deadline + 0.25);
+            assert_eq!(out.attempts > 0, race);
+            let drain = Instant::now();
+            while out.live_lanes.count() != 0 && drain.elapsed() < Duration::from_secs(2) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(out.live_lanes.count(), 0);
+        }
+    }
+
     fn squeeze_sheet() -> Instance {
         // Tile edges are normalized, so put the slack between two rotated 5x10
         // rectangles per set. Three 12 mm tiles use 38.02 mm, four use 51.03.
@@ -5119,6 +5598,74 @@ mod tests {
         assert_eq!(n, 3);
         search.cells = Arc::new(pool);
         (search, BestStore::new(Instant::now(), n, sol))
+    }
+
+    #[test]
+    fn weave_starts_merge_by_length_then_source_for_this_target_only() {
+        static SEEN: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+        let opts = Options {
+            squeeze_starts: 3,
+            ..squeeze_options()
+        };
+        let (mut search, best) = squeeze_fixture(&opts, &[12., 13.]);
+        let warm = search.cells.warm_tiling(&search.inst, 4).unwrap();
+        let tie = extent(&search.inst, &warm).1;
+        // Two tilings (51.03, 55.03) compete with 50, 51.03 and 52.
+        // A two-piece marker distinguishes the extra on the exact tie.
+        search.extra_starts.insert(5, vec![(49., loose_cell(49.))]);
+        search.extra_starts.insert(
+            4,
+            vec![
+                (50., loose_cell(50.)),
+                (tie, loose_cell(tie)),
+                (52., loose_cell(52.)),
+            ],
+        );
+        search.squeeze_job = |inst, sol, len, opts, _| {
+            SEEN.lock()
+                .unwrap()
+                .push((extent(inst, sol).1 as usize, sol.placements.len()));
+            crate::squeeze::squeeze(inst, sol, len, opts, &|| true)
+        };
+        search.squeeze(&best, Duration::from_secs(3));
+        let seen = SEEN.lock().unwrap();
+        assert_eq!(&seen[..VARIANTS.len()], &[(50, 2); VARIANTS.len()]);
+        assert_eq!(
+            &seen[VARIANTS.len()..],
+            &[(51, 8), (51, 2)].repeat(VARIANTS.len())
+        );
+        assert_eq!(
+            extent(
+                &search.inst,
+                &search.cells.warm_tiling(&search.inst, 4).unwrap()
+            )
+            .1,
+            tie
+        );
+    }
+
+    #[test]
+    fn weave_near_miss_squeezes_without_a_plan_even_in_single_start_mode() {
+        for (starts, target, max, expected) in [
+            (1, 4, 0.1, 4),
+            (2, 4, 0.1, 4),
+            (1, 5, 0.1, 3),
+            (1, 4, 0.01, 3),
+        ] {
+            let opts = Options {
+                squeeze_starts: starts,
+                squeeze_max: max,
+                ..squeeze_options()
+            };
+            let (mut search, best) = squeeze_fixture(&opts, &[12.]);
+            let sol = search.cells.warm_tiling(&search.inst, 4).unwrap();
+            search.cells = Arc::new(Cells::default());
+            search
+                .extra_starts
+                .insert(target, vec![(extent(&search.inst, &sol).1, sol)]);
+            search.squeeze(&best, Duration::from_secs(3));
+            assert_eq!(best.0.lock().unwrap().n, expected);
+        }
     }
 
     #[test]
@@ -5540,6 +6087,7 @@ mod tests {
             inst: Arc::new(inst.clone()),
             opts,
             cells: Arc::new(Cells::default()),
+            extra_starts: BTreeMap::new(),
             jammed_starts: BTreeSet::new(),
             squeeze_job: crate::squeeze::squeeze,
             engine,

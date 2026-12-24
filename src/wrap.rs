@@ -96,6 +96,18 @@ pub fn search_from(
     symmetric: bool,
     start: Instant,
 ) -> Result<Outcome, String> {
+    search_until(inst, sets, secs, seed, symmetric, start, None)
+}
+
+pub(crate) fn search_until(
+    inst: &Instance,
+    sets: u32,
+    secs: f64,
+    seed: u64,
+    symmetric: bool,
+    start: Instant,
+    deadline: Option<Instant>,
+) -> Result<Outcome, String> {
     if sets == 0 {
         return Err("--sets must be positive".into());
     }
@@ -122,7 +134,15 @@ pub fn search_from(
         compress_secs: secs * f64::from(DEFAULT_COMPRESS_TIME_RATIO),
         ..Default::default()
     };
-    let cfg = search_config(&job)?;
+    let mut cfg = search_config(&job)?;
+    if let Some(end) = deadline {
+        let budget = end.saturating_duration_since(start);
+        cfg.expl_cfg.time_limit = cfg.expl_cfg.time_limit.min(budget);
+        cfg.cmpr_cfg.time_limit = cfg
+            .cmpr_cfg
+            .time_limit
+            .min(budget - cfg.expl_cfg.time_limit);
+    }
     let instance = import_job(inst, &job, &cfg)?;
     let result = wrap::optimize(
         instance,
@@ -131,6 +151,9 @@ pub fn search_from(
         start,
     )
     .map_err(|e| format!("wrap optimization: {e}"))?;
+    if deadline.is_some_and(|end| Instant::now() >= end) {
+        return Err("wrap deadline reached".into());
+    }
     let (mut placements, _) = export_poses(inst, &result.solution, shift(&job));
     let mut counts = vec![0u64; inst.types().len()];
     for p in &mut placements {
@@ -139,6 +162,7 @@ pub fn search_from(
         *count += 1;
     }
     let until = Instant::now() + Duration::from_secs(2);
+    let until = deadline.map_or(until, |end| end.min(until));
     let (mut jam, period) = finish(
         inst,
         Solution { placements },
