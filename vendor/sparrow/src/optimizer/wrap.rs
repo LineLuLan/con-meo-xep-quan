@@ -4,6 +4,7 @@
 //! before integration, especially when many translations fit in the window.
 use super::{
     compress::{SplitSequence, split_position},
+    ends::{Edge, Evaluator},
     lbf::LBFBuilder,
     separator::{SeparatorConfig, image},
 };
@@ -127,11 +128,12 @@ pub(crate) fn overlap(a: &SPolygon, b: &SPolygon) -> bool {
 }
 
 pub(crate) struct Search {
-    inst: SPInstance,
+    pub(super) inst: SPInstance,
+    pub(super) edge: Option<Edge>,
     pub layout: Layout,
     pub window: Window,
     indices: Vec<usize>,
-    poses: Vec<Dt>,
+    pub(super) poses: Vec<Dt>,
     // The unshifted representative is always first.
     pub keys: Vec<Vec<(PItemKey, f32)>>,
     pub ct: CollisionTracker,
@@ -173,6 +175,7 @@ impl Search {
         let n = indices.len();
         Ok(Self {
             inst,
+            edge: None,
             layout,
             window,
             indices,
@@ -183,9 +186,30 @@ impl Search {
         })
     }
 
+    pub(super) fn with_edge(
+        inst: SPInstance,
+        width: f32,
+        indices: Vec<usize>,
+        edge: Edge,
+    ) -> anyhow::Result<Self> {
+        let free = indices.len();
+        let mut s = Self::new(inst, width, false, indices)?;
+        s.window.x0 = 0.;
+        s.indices.extend(edge.frozen.iter().map(|&(idx, _)| idx));
+        s.keys.resize(free + edge.frozen.len(), vec![]);
+        s.edge = Some(edge);
+        Ok(s)
+    }
+
     fn place(&mut self, i: usize, dt: Dt) {
-        let dt = self.window.wrap(dt);
-        self.poses[i] = dt;
+        let dt = if self.edge.is_some() {
+            dt
+        } else {
+            self.window.wrap(dt)
+        };
+        if i < self.poses.len() {
+            self.poses[i] = dt;
+        }
         let keys = &mut self.keys[i];
         for (pk, _) in keys.drain(..) {
             self.ct.pk_idx_map.remove(pk);
@@ -195,6 +219,9 @@ impl Search {
         let pk = self.layout.place_item(item, dt);
         keys.push((pk, 0.));
         self.ct.pk_idx_map.insert(pk, i);
+        if self.edge.is_some() {
+            return;
+        }
         let b = self.layout.placed_items()[pk].shape().bbox();
         self.window.images(dt, b, None, |copy, factor| {
             if copy != dt {
@@ -212,12 +239,14 @@ impl Search {
         let shapes = self.layout.placed_items();
         let a = shapes[self.keys[i][0].0].shape();
         let wall = self.layout.container().outer_cd().bbox();
-        self.ct.container_collisions[i].loss =
-            if a.bbox().y_min <= wall.y_min || a.bbox().y_max >= wall.y_max {
-                quantify_collision_poly_container(a, wall)
-            } else {
-                0.
-            };
+        self.ct.container_collisions[i].loss = if a.bbox().y_min <= wall.y_min
+            || a.bbox().y_max >= wall.y_max
+            || (self.edge.is_some() && a.bbox().x_min <= wall.x_min)
+        {
+            quantify_collision_poly_container(a, wall)
+        } else {
+            0.
+        };
         for j in first..self.ct.size {
             let (u, v) = (i.min(j), i.max(j));
             let a = shapes[self.keys[u][0].0].shape();
@@ -233,7 +262,7 @@ impl Search {
         }
     }
 
-    fn reset(&mut self, period: f32, poses: &[Dt], keep_weights: bool) {
+    pub(super) fn reset(&mut self, period: f32, poses: &[Dt], keep_weights: bool) {
         self.window.period = period;
         if !keep_weights {
             self.ct = CollisionTracker::empty(self.indices.len());
@@ -241,12 +270,18 @@ impl Search {
         for (i, &dt) in poses.iter().enumerate() {
             self.place(i, dt);
         }
+        // Only free rows contribute loss. Register each frozen image
+        // separately so different neighbours have independent weights.
+        for i in poses.len()..self.indices.len() {
+            let dt = self.edge.as_ref().unwrap().frozen[i - poses.len()].1;
+            self.place(i, at_x(dt, period + dt.translation().0));
+        }
         for i in 0..poses.len() {
             self.row(i, i);
         }
     }
 
-    fn try_move(&mut self, i: usize, dt: Dt) -> bool {
+    pub(super) fn try_move(&mut self, i: usize, dt: Dt) -> bool {
         let old = self.poses[i];
         let before = self.ct.get_weighted_loss(self.keys[i][0].0);
         self.place(i, dt);
@@ -259,7 +294,7 @@ impl Search {
         true
     }
 
-    fn shrink(&mut self, next: f32, split: f32) {
+    pub(super) fn shrink(&mut self, next: f32, split: f32) {
         let w = self.window;
         let delta = w.period - next;
         let s = split.min(w.period - split);
@@ -290,7 +325,7 @@ impl Search {
             let initial = min;
             let mut stale = 0;
             while stale < cfg.iter_no_imprv_limit && Instant::now() < end {
-                let mut candidates: Vec<_> = (0..self.ct.size)
+                let mut candidates: Vec<_> = (0..self.poses.len())
                     .filter(|&i| self.ct.get_loss(self.keys[i][0].0) > 0.)
                     .collect();
                 candidates.shuffle(rng);
@@ -307,15 +342,31 @@ impl Search {
                         x_max: self.window.x0 + self.window.period,
                         ..self.layout.container().outer_cd().bbox()
                     };
-                    let (sample, count) = search_in(
-                        &self.layout,
-                        self.inst.item(self.indices[i]),
-                        Some(pk),
-                        WrapEvaluator::new(self, i),
-                        cfg.sample_config,
-                        rng,
-                        region,
-                    );
+                    let item = self.inst.item(self.indices[i]);
+                    let (sample, count) = if let Some(edge) = &self.edge {
+                        search_in(
+                            &self.layout,
+                            item,
+                            Some(pk),
+                            Evaluator::new(self, i),
+                            cfg.sample_config,
+                            rng,
+                            Rect {
+                                x_max: region.x_max + edge.diameter,
+                                ..region
+                            },
+                        )
+                    } else {
+                        search_in(
+                            &self.layout,
+                            item,
+                            Some(pk),
+                            WrapEvaluator::new(self, i),
+                            cfg.sample_config,
+                            rng,
+                            region,
+                        )
+                    };
                     self.evals += count;
                     if let Some((dt, _)) = sample {
                         self.try_move(i, dt);
@@ -347,11 +398,12 @@ impl Search {
     }
 
     fn swap(&mut self, cutoff: f32, rng: &mut Generator) {
-        if self.ct.size < 2 {
+        if self.poses.len() < 2 {
             return;
         }
         let shape = |i: usize| self.inst.item(self.indices[i]).shape_cd();
-        let large = (0..self.ct.size).filter(|&i| shape(i).surrogate().convex_hull_area >= cutoff);
+        let large =
+            (0..self.poses.len()).filter(|&i| shape(i).surrogate().convex_hull_area >= cutoff);
         let Some(a) = large.clone().choose(rng) else {
             return;
         };
@@ -362,7 +414,7 @@ impl Search {
                     && different(shape(a).diameter(), shape(i).diameter())
             })
             .choose(rng)
-            .or_else(|| (0..self.ct.size).filter(|&i| i != a).choose(rng))
+            .or_else(|| (0..self.poses.len()).filter(|&i| i != a).choose(rng))
             .unwrap();
         self.poses.swap(a, b);
         for i in [a, b] {
@@ -487,6 +539,19 @@ pub fn optimize(
         })
         .collect();
     s.reset(period, &poses, false);
+    refine(s, cfg, rng, transition, end, floor)
+}
+
+pub(super) fn refine(
+    mut s: Search,
+    cfg: &SparrowConfig,
+    mut rng: Generator,
+    transition: Instant,
+    end: Instant,
+    floor: f32,
+) -> anyhow::Result<ResultBlock> {
+    let expl = &cfg.expl_cfg;
+    let cmpr = &cfg.cmpr_cfg;
     let (mut period, mut best) = s.explore(expl, &mut rng, transition, floor)?;
     let now = Instant::now();
     let budget = if expl.stall_handoff.is_some() {
@@ -530,7 +595,7 @@ pub fn optimize(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::config::DEFAULT_SPARROW_CONFIG;
     use crate::eval::sample_eval::{SampleEval, SampleEvaluator};
@@ -541,7 +606,7 @@ mod tests {
     };
     use rand::RngExt;
 
-    fn fixture(sym: bool) -> Search {
+    pub(in crate::optimizer) fn fixture(sym: bool) -> Search {
         let inst = import_instance(
             &Importer::new(DEFAULT_SPARROW_CONFIG.cde_config, None, None),
             &ExtSPInstance {

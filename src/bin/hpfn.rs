@@ -82,6 +82,15 @@ impl Cli {
 enum Action {
     /// Build per-type lattice blocks and finish a fixed number of sets.
     Bytype(BytypeArgs),
+    /// Fill a sheet with a certified periodic middle and two searched ends.
+    Weave {
+        input: PathBuf,
+        pattern: PathBuf,
+        #[command(flatten)]
+        options: hpfn::weave::Options,
+        #[arg(short)]
+        output: PathBuf,
+    },
     /// Search one repeating block without left or right walls.
     Wrap {
         input: PathBuf,
@@ -759,6 +768,37 @@ fn bench(
 fn run(action: Action, start: Instant) -> Result<bool, String> {
     match action {
         Action::Bytype(args) => return run_bytype(args, start),
+        Action::Weave {
+            input,
+            pattern,
+            options,
+            output,
+        } => {
+            let result = (|| -> Result<_, String> {
+                let inst = read_instance(input)?;
+                let text = fs::read_to_string(&pattern)
+                    .map_err(|e| format!("{}: {e}", pattern.display()))?;
+                let cell = read_layout(&inst, &text)?;
+                hpfn::weave::search_from(&inst, &cell, &options, start)
+            })();
+            let empty = hpfn::weave::Outcome::default();
+            let r = result.as_ref().unwrap_or(&empty);
+            let [length, left, right] = r.lengths.unwrap_or([f64::INFINITY; 3]);
+            let squeezed = r.squeezed.map_or_else(|| "-".into(), |x| format!("{x:.6}"));
+            println!(
+                "weave: target={} middle={} lanes={} length={length:.6} left={left:.6} right={right:.6} squeezed={squeezed} fits={} elapsed={:.3}",
+                options.target,
+                r.middle,
+                options.threads,
+                r.output.is_some(),
+                start.elapsed().as_secs_f64()
+            );
+            if let Some(text) = result?.output {
+                write(&output, &text)?;
+            } else {
+                process::exit(3);
+            }
+        }
         Action::Wrap {
             input,
             sets,

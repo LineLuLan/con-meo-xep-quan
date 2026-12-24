@@ -44,3 +44,7 @@ bypass these overrides.
   symmetry for HPFN's research command `wrap`. It uses `search_in` to sample
   one period and `WrapEvaluator` to score all interacting images, including
   a representative's own copies. HPFN certifies the exported block in f64.
+- `optimizer::ends::optimize` shares the exploration and compression loops
+  in `optimizer::wrap` with HPFN's research command `weave`. It samples
+  free pieces up to one diameter past the cut. Frozen images move together
+  with the cut and contribute only to collisions with free pieces.

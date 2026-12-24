@@ -426,7 +426,7 @@ fn external(inst: &Instance, job: &StripJob) -> Result<ExtSPInstance, String> {
     })
 }
 
-fn local_bounds(inst: &Instance, p: &Placement) -> Bounds {
+pub(crate) fn local_bounds(inst: &Instance, p: &Placement) -> Bounds {
     let piece = &inst.types()[p.type_idx];
     if let Some(r) = piece.radius {
         return Bounds {
@@ -1251,6 +1251,7 @@ mod tests {
         let start = Instant::now() - Duration::from_secs(1);
         let last = Cell::new(start);
         let mut listener = Target {
+            trace: None,
             moves: 0,
             separation_secs: 0.,
             inst: &inst,
@@ -1773,6 +1774,7 @@ mod tests {
         let seed = import_seed(&inst, &job, &poses);
         let hit = AtomicBool::new(false);
         let mut listener = Target {
+            trace: None,
             moves: 0,
             separation_secs: 0.,
             inst: &inst,
@@ -1805,6 +1807,7 @@ mod tests {
         assert!(f64::from(seed.strip_width()) > inst.l);
         let hit = AtomicBool::new(false);
         let mut listener = Target {
+            trace: None,
             moves: 0,
             separation_secs: 0.,
             inst: &inst,

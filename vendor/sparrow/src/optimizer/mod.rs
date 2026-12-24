@@ -23,6 +23,7 @@ mod worker;
 pub mod explore;
 pub mod compress;
 pub mod wrap;
+pub mod ends;
 
 /// Algorithm 11 from https://doi.org/10.48550/arXiv.2509.13329
 ///

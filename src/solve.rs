@@ -1273,10 +1273,10 @@ impl TailCut<'_> {
     }
 }
 
-struct SqueezeVariant(f64, f64, usize, f64, f64);
+pub(crate) struct SqueezeVariant(f64, f64, usize, f64, f64);
 
 impl SqueezeVariant {
-    fn options(&self) -> SqueezeOptions {
+    pub(crate) fn options(&self) -> SqueezeOptions {
         let Self(relax, rot_scale, max_sweeps, step, min_step) = *self;
         SqueezeOptions {
             relax,
@@ -1295,7 +1295,7 @@ impl SqueezeVariant {
 // Sample of 40 train files (2026-12-18): every win came from one of these lanes
 // within 15 s; the slow lanes (10000 sweeps, step 0.1) never won and jam at the
 // same length, so they only cost time.
-const VARIANTS: [SqueezeVariant; 6] = [
+pub(crate) const VARIANTS: [SqueezeVariant; 6] = [
     SqueezeVariant(1.9, 1., 3000, 0.25, 0.02),
     SqueezeVariant(1.8, 0.3, 3000, 0.25, 0.02),
     SqueezeVariant(1.8, 1., 3000, 0.25, 0.02),
