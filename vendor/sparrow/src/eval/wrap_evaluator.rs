@@ -28,7 +28,7 @@ impl<'a> WrapEvaluator<'a> {
         let layout = &search.layout;
         let pk = search.keys[i][0].0;
         let item = layout.placed_items()[pk].item();
-        let ignored = search.keys[i]
+        let mut ignored: Vec<_> = search.keys[i]
             .iter()
             .map(|&(key, _)| {
                 let entity = BasicHazardEntity::from((key, &layout.placed_items()[key]));
@@ -41,6 +41,14 @@ impl<'a> WrapEvaluator<'a> {
                 )
             })
             .collect();
+        if search.window.slack.is_some() {
+            // The smaller box replaces the layout exterior on both axes.
+            let exterior = BasicHazardEntity::Exterior;
+            ignored.push((
+                layout.cde().haz_key(&exterior).expect("strip exterior"),
+                exterior,
+            ));
+        }
         Self {
             search,
             item,
@@ -68,6 +76,12 @@ impl SampleEvaluator for WrapEvaluator<'_> {
         let original = self.item.shape_cd().as_ref();
         let shape = self.shape.transform_from(original, &dt.compose());
         self.loss.reload(bound, shape);
+        if window.slack.is_some()
+            && (!window.covers(shape.bbox())
+                || self.loss.add_container(self.search.wall_loss(shape)))
+        {
+            return SampleEval::Invalid;
+        }
         self.collector.clear();
         // Suppress every stored copy. The diagonal depends on the proposed
         // pose on both sides, including when it crosses several periods.

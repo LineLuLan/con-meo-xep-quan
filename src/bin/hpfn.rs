@@ -91,7 +91,7 @@ enum Action {
         #[arg(short)]
         output: PathBuf,
     },
-    /// Search one repeating block without left or right walls.
+    /// Search one repeating block with optional end walls.
     Wrap {
         input: PathBuf,
         #[arg(long)]
@@ -102,6 +102,9 @@ enum Action {
         seed: u64,
         #[arg(long)]
         symmetric: bool,
+        /// Limit the inflated block length to the period plus MM.
+        #[arg(long, value_name = "MM", allow_hyphen_values = true)]
+        slack: Option<f32>,
         #[arg(short)]
         output: PathBuf,
     },
@@ -809,10 +812,11 @@ fn run(action: Action, start: Instant) -> Result<bool, String> {
             secs,
             seed,
             symmetric,
+            slack,
             output,
         } => {
             let inst = read_instance(input)?;
-            let r = hpfn::wrap::search_from(&inst, sets, secs, seed, symmetric, start)?;
+            let r = hpfn::wrap::search_from(&inst, sets, secs, seed, symmetric, slack, start)?;
             write(&output, &emit(&inst, &r.solution))?;
             println!(
                 "wrap: sets={sets} period={} jam_period={} box={:.6} density={:.6} evals={} elapsed={:.3}",

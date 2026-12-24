@@ -67,23 +67,36 @@ fn finish(
     mut solution: Solution,
     mut period: f64,
     sets: usize,
+    slack: Option<f32>,
     stop: &dyn Fn() -> bool,
 ) -> Result<(State, f64), String> {
-    normalize(inst, &mut solution);
+    let original_box = normalize(inst, &mut solution);
+    let fits = |width: f64, p: f64| slack.is_none_or(|mm| width <= p + f64::from(mm));
     let original = certify(inst, &solution, period, sets);
     let jam = shrink(inst, &solution, period, stop);
     if let Some(mut jam) = jam {
-        normalize(inst, &mut jam.solution);
+        let box_len = normalize(inst, &mut jam.solution);
         if certify(inst, &jam.solution, jam.period, sets).is_ok() {
-            if original.is_err() && certify(inst, &jam.solution, period, sets).is_err() {
-                period = jam.period;
+            let p = if (original.is_err() || slack.is_some())
+                && certify(inst, &jam.solution, period, sets).is_err()
+            {
+                jam.period
+            } else {
+                period
+            };
+            // The unwalled projector can shorten the pitch but spread
+            // the ends apart. Retain the certified input in that case.
+            if fits(box_len, p) {
+                return Ok((jam, p));
             }
-            return Ok((jam, period));
         }
     }
     if let Err(error) = original {
         period = widen(inst, &solution, period, sets, stop)
             .ok_or_else(|| format!("no certified wrap layout: {error}"))?;
+    }
+    if !fits(original_box, period) {
+        return Err("certified block exceeds --slack".into());
     }
     Ok((State { solution, period }, period))
 }
@@ -94,9 +107,10 @@ pub fn search_from(
     secs: f64,
     seed: u64,
     symmetric: bool,
+    slack: Option<f32>,
     start: Instant,
 ) -> Result<Outcome, String> {
-    search_until(inst, sets, secs, seed, symmetric, start, None)
+    search(inst, sets, secs, seed, symmetric, slack, (start, None))
 }
 
 pub(crate) fn search_until(
@@ -108,6 +122,49 @@ pub(crate) fn search_until(
     start: Instant,
     deadline: Option<Instant>,
 ) -> Result<Outcome, String> {
+    search(inst, sets, secs, seed, symmetric, None, (start, deadline))
+}
+
+fn search(
+    inst: &Instance,
+    sets: u32,
+    secs: f64,
+    seed: u64,
+    symmetric: bool,
+    slack: Option<f32>,
+    (start, deadline): (Instant, Option<Instant>),
+) -> Result<Outcome, String> {
+    let (solution, period, evals) =
+        search_block(inst, sets, secs, seed, symmetric, slack, (start, deadline))?;
+    let until = Instant::now() + Duration::from_secs(2);
+    let until = deadline.map_or(until, |end| end.min(until));
+    let (mut jam, period) = finish(inst, solution, period, sets as usize, slack, &|| {
+        Instant::now() >= until
+    })?;
+    let box_len = normalize(inst, &mut jam.solution);
+    certify(inst, &jam.solution, jam.period, sets as usize)?;
+    Ok(Outcome {
+        solution: jam.solution,
+        period,
+        jam_period: jam.period,
+        box_len,
+        density: inst.set_area() * f64::from(sets) / (inst.w * jam.period),
+        evals,
+    })
+}
+
+fn search_block(
+    inst: &Instance,
+    sets: u32,
+    secs: f64,
+    seed: u64,
+    symmetric: bool,
+    slack: Option<f32>,
+    (start, deadline): (Instant, Option<Instant>),
+) -> Result<(Solution, f64, usize), String> {
+    if slack.is_some_and(|mm| !mm.is_finite() || mm < 0.) {
+        return Err("--slack must be finite and nonnegative".into());
+    }
     if sets == 0 {
         return Err("--sets must be positive".into());
     }
@@ -149,6 +206,7 @@ pub(crate) fn search_until(
         &cfg,
         Xoshiro256PlusPlus::seed_from_u64(seed),
         start,
+        slack,
     )
     .map_err(|e| format!("wrap optimization: {e}"))?;
     if deadline.is_some_and(|end| Instant::now() >= end) {
@@ -161,31 +219,48 @@ pub(crate) fn search_until(
         p.set_id = (*count % u64::from(sets)) as u32 + 1;
         *count += 1;
     }
-    let until = Instant::now() + Duration::from_secs(2);
-    let until = deadline.map_or(until, |end| end.min(until));
-    let (mut jam, period) = finish(
-        inst,
+    Ok((
         Solution { placements },
         f64::from(result.period),
-        sets as usize,
-        &|| Instant::now() >= until,
-    )?;
-    let box_len = normalize(inst, &mut jam.solution);
-    certify(inst, &jam.solution, jam.period, sets as usize)?;
-    Ok(Outcome {
-        solution: jam.solution,
-        period,
-        jam_period: jam.period,
-        box_len,
-        density: inst.set_area() * f64::from(sets) / (inst.w * jam.period),
-        evals: result.evals,
-    })
+        result.evals,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Placement, io::parse_instance};
+
+    #[test]
+    fn slack_blocks_certify_before_exact_shrink() {
+        let inst = parse_instance(
+            r#"{"L":1000,"W":40.02,"pieces":[{"id":"p","quantity":1,
+            "vertices":[[0,0],[100,0],[140,40],[40,40]],"angles":[0,180]}]}"#,
+        )
+        .unwrap();
+        for symmetric in [false, true] {
+            for mm in [0., 30., 200.] {
+                let (mut block, period, _) = search_block(
+                    &inst,
+                    2,
+                    0.3,
+                    1,
+                    symmetric,
+                    Some(mm),
+                    (Instant::now(), None),
+                )
+                .unwrap();
+                let width = normalize(&inst, &mut block);
+                assert_eq!(block.placements.len(), 2);
+                certify(&inst, &block, period, 2).unwrap();
+                assert!(
+                    width <= period + f64::from(mm) - inst.gap + 0.05,
+                    "{symmetric} {mm} {width} {period}"
+                );
+                assert!(width - period <= f64::from(mm));
+            }
+        }
+    }
 
     fn circle() -> (Instance, Solution) {
         let inst =
@@ -204,10 +279,38 @@ mod tests {
     }
 
     #[test]
+    fn slack_keeps_certified_block_when_exact_projection_expands_it() {
+        // A 3-4-5 triangle just clears the strict 1 mm gap. The exact
+        // projector needs more clearance, and the y walls force dx up.
+        let inst =
+            parse_instance(r#"{"L":100,"W":8,"pieces":[{"id":"c","quantity":1,"radius":2}]}"#)
+                .unwrap();
+        let mut sol = circle().1;
+        sol.placements[0].ty = 2.;
+        let mut second = sol.placements[0].clone();
+        second.set_id = 2;
+        second.tx += 3.0001;
+        second.ty = 6.;
+        sol.placements.push(second);
+        let period = normalize(&inst, &mut sol);
+        certify(&inst, &sol, period, 2).unwrap();
+        let (mut jam, _) = finish(&inst, sol.clone(), period, 2, Some(1.), &|| false).unwrap();
+        assert!(jam.period < period && normalize(&inst, &mut jam.solution) > period);
+        let (mut kept, p) = finish(&inst, sol.clone(), period, 2, Some(0.), &|| false).unwrap();
+        assert_eq!((kept.period, p), (period, period));
+        assert!(normalize(&inst, &mut kept.solution) <= p);
+        certify(&inst, &kept.solution, p, 2).unwrap();
+        // At P=6.5 the input still certifies but neither block fits.
+        certify(&inst, &sol, 6.5, 2).unwrap();
+        assert!(matches!(finish(&inst, sol, 6.5, 2, Some(0.), &|| false),
+                         Err(e) if e.contains("--slack")));
+    }
+
+    #[test]
     fn rounding_miss_widens_to_first_passing_float() {
         // Diameter 4 + gap 1 is short by the strict checker's 1e-5 margin.
         let (inst, sol) = circle();
-        let (jam, period) = finish(&inst, sol, 5., 1, &|| false).unwrap();
+        let (jam, period) = finish(&inst, sol, 5., 1, None, &|| false).unwrap();
         assert_eq!(jam.period, period);
         assert!((period - 5.00001).abs() < 1e-9);
         assert!(certify(&inst, &jam.solution, period, 1).is_ok());
@@ -217,9 +320,9 @@ mod tests {
     #[test]
     fn interrupted_projection_keeps_only_certified_input() {
         let (inst, sol) = circle();
-        let (jam, period) = finish(&inst, sol.clone(), 6., 1, &|| true).unwrap();
+        let (jam, period) = finish(&inst, sol.clone(), 6., 1, None, &|| true).unwrap();
         assert_eq!((jam.period, period), (6., 6.));
-        assert!(finish(&inst, sol, 5., 1, &|| true).is_err());
+        assert!(finish(&inst, sol, 5., 1, None, &|| true).is_err());
     }
 
     #[test]
@@ -228,6 +331,6 @@ mod tests {
         let mut other = sol.placements[0].clone();
         other.set_id = 2;
         sol.placements.push(other);
-        assert!(finish(&inst, sol, 12., 2, &|| false).is_err());
+        assert!(finish(&inst, sol, 12., 2, None, &|| false).is_err());
     }
 }

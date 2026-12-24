@@ -59,6 +59,11 @@ impl<'a> CollisionLossEvaluator<'a> {
         self.loss
     }
 
+    pub(super) fn add_container(&mut self, loss: f32) -> bool {
+        self.loss += loss * self.ct.get_container_weight(self.current_pk);
+        self.loss > self.loss_bound
+    }
+
     /// A candidate's own images aren't layout hazards at the proposed pose.
     pub(super) fn add_image(&mut self, other: &SPolygon, shape: &SPolygon, weight: f32) -> bool {
         #[cfg(feature = "simd")]

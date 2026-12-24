@@ -39,6 +39,7 @@ pub(crate) struct Window {
     pub x0: f32,
     pub period: f32,
     pub symmetric: bool,
+    pub slack: Option<f32>,
     mirror: Strip,
     radius: f32,
 }
@@ -48,7 +49,37 @@ fn at_x(dt: Dt, x: f32) -> Dt {
 }
 
 impl Window {
+    fn bounds(self) -> (f32, f32) {
+        match self.slack {
+            Some(mm) => {
+                let half = (self.period + mm) * 0.5;
+                (self.x0 - half, self.x0 + half)
+            }
+            None => (self.x0, self.x0 + self.period),
+        }
+    }
+
+    // Focused sampling and descent can take the origin one radius
+    // beyond either wall. Include another radius for the sample itself.
+    fn image_range(self) -> (f32, f32) {
+        let (lo, hi) = self.bounds();
+        let reach = if self.slack.is_some() {
+            2. * self.radius
+        } else {
+            self.radius
+        };
+        (lo - reach, hi + reach)
+    }
+
+    pub fn covers(self, b: Rect) -> bool {
+        let (lo, hi) = self.image_range();
+        b.x_min >= lo && b.x_max <= hi
+    }
+
     pub fn wrap(self, dt: Dt) -> Dt {
+        if self.slack.is_some() {
+            return dt;
+        }
         let x = dt.translation().0;
         if x >= self.x0 && x < self.x0 + self.period {
             return dt;
@@ -75,10 +106,7 @@ impl Window {
         query: Option<Rect>,
         mut visit: impl FnMut(Dt, f32) -> bool,
     ) -> bool {
-        let (lo, hi) = query.map_or(
-            (self.x0 - self.radius, self.x0 + self.period + self.radius),
-            |q| (q.x_min, q.x_max),
-        );
+        let (lo, hi) = query.map_or_else(|| self.image_range(), |q| (q.x_min, q.x_max));
         let pad = 8. * f32::EPSILON * (self.x0 + self.period + self.mirror.fixed_height);
         for turn in [false, true] {
             if turn && !self.symmetric {
@@ -146,6 +174,7 @@ impl Search {
         period: f32,
         symmetric: bool,
         indices: Vec<usize>,
+        slack: Option<f32>,
     ) -> anyhow::Result<Self> {
         let radius = inst
             .items
@@ -156,18 +185,33 @@ impl Search {
         // Query corners reach one radius beyond the window. A touching
         // image can extend another diameter, regardless of its orientation.
         let mut mirror = inst.base_strip;
-        let x0 = 4. * radius + mirror.shape_modify_config.offset.unwrap_or(0.);
+        let mut x0 = 4. * radius + mirror.shape_modify_config.offset.unwrap_or(0.);
+        if let Some(mm) = slack {
+            anyhow::ensure!(mm.is_finite() && mm >= 0., "invalid slack");
+            // Keep the mirror fixed at the initial box centre even as P
+            // shrinks. Leave room for the extra radius in image_range.
+            x0 += (period + mm) * 0.5 + radius;
+            anyhow::ensure!(
+                x0.is_finite() && x0 > (period + mm) * 0.5,
+                "slack out of range"
+            );
+        }
         mirror.width = 2. * x0;
         let window = Window {
             x0,
             period,
             symmetric,
+            slack,
             mirror,
             radius,
         };
         let layout = Layout::new(
             Strip {
-                width: period + 2. * x0,
+                width: if slack.is_some() {
+                    mirror.width
+                } else {
+                    period + 2. * x0
+                },
                 ..mirror
             }
             .try_into()?,
@@ -193,7 +237,7 @@ impl Search {
         edge: Edge,
     ) -> anyhow::Result<Self> {
         let free = indices.len();
-        let mut s = Self::new(inst, width, false, indices)?;
+        let mut s = Self::new(inst, width, false, indices, None)?;
         s.window.x0 = 0.;
         s.indices.extend(edge.frozen.iter().map(|&(idx, _)| idx));
         s.keys.resize(free + edge.frozen.len(), vec![]);
@@ -233,20 +277,39 @@ impl Search {
         });
     }
 
+    fn region(&self) -> Rect {
+        let (x_min, x_max) = self.window.bounds();
+        Rect {
+            x_min,
+            x_max,
+            ..self.layout.container().outer_cd().bbox()
+        }
+    }
+
+    pub fn wall_loss(&self, a: &SPolygon) -> f32 {
+        let boxed = self.window.slack.is_some();
+        let wall = if boxed {
+            self.region()
+        } else {
+            self.layout.container().outer_cd().bbox()
+        };
+        if a.bbox().y_min <= wall.y_min
+            || a.bbox().y_max >= wall.y_max
+            || ((boxed || self.edge.is_some()) && a.bbox().x_min <= wall.x_min)
+            || (boxed && a.bbox().x_max >= wall.x_max)
+        {
+            quantify_collision_poly_container(a, wall)
+        } else {
+            0.
+        }
+    }
+
     // Fix the direction by row index, even when moving the other member.
     // Reversing the pair at f32 contact can change a collision into a miss.
     fn row(&mut self, i: usize, first: usize) {
         let shapes = self.layout.placed_items();
         let a = shapes[self.keys[i][0].0].shape();
-        let wall = self.layout.container().outer_cd().bbox();
-        self.ct.container_collisions[i].loss = if a.bbox().y_min <= wall.y_min
-            || a.bbox().y_max >= wall.y_max
-            || (self.edge.is_some() && a.bbox().x_min <= wall.x_min)
-        {
-            quantify_collision_poly_container(a, wall)
-        } else {
-            0.
-        };
+        self.ct.container_collisions[i].loss = self.wall_loss(a);
         for j in first..self.ct.size {
             let (u, v) = (i.min(j), i.max(j));
             let a = shapes[self.keys[u][0].0].shape();
@@ -302,7 +365,18 @@ impl Search {
         for dt in &mut poses {
             let x = dt.translation().0;
             let u = x - w.x0;
-            let shift = if !w.symmetric {
+            let shift = if w.slack.is_some() {
+                // Recenter the split in the period. Move the two outer
+                // groups with their walls, leaving the symmetric core fixed.
+                let cut = split - w.period * 0.5;
+                if w.symmetric && u.abs() <= cut.abs() {
+                    0.
+                } else if u > cut {
+                    delta * 0.5
+                } else {
+                    -delta * 0.5
+                }
+            } else if !w.symmetric {
                 if u > split { delta } else { 0. }
             } else if u <= s {
                 0.
@@ -337,11 +411,7 @@ impl Search {
                     if self.ct.get_loss(pk) == 0. {
                         continue;
                     }
-                    let region = Rect {
-                        x_min: self.window.x0,
-                        x_max: self.window.x0 + self.window.period,
-                        ..self.layout.container().outer_cd().bbox()
-                    };
+                    let region = self.region();
                     let item = self.inst.item(self.indices[i]);
                     let (sample, count) = if let Some(edge) = &self.edge {
                         search_in(
@@ -504,6 +574,7 @@ pub fn optimize(
     cfg: &SparrowConfig,
     mut rng: Generator,
     start: Instant,
+    slack: Option<f32>,
 ) -> anyhow::Result<ResultBlock> {
     let expl = &cfg.expl_cfg;
     let cmpr = &cfg.cmpr_cfg;
@@ -530,12 +601,17 @@ pub fn optimize(
     let floor = inst.item_area() / inst.base_strip.fixed_height;
     let items = initial.layout().placed_items();
     let indices = items.values().map(|p| p.item().idx()).collect();
-    let mut s = Search::new(inst, period, sym, indices)?;
+    let mut s = Search::new(inst, period, sym, indices, slack)?;
+    let origin = if slack.is_some() {
+        s.window.x0 - period * 0.5
+    } else {
+        s.window.x0
+    };
     let poses: Vec<_> = items
         .values()
         .map(|p| {
             let dt = p.d_transf();
-            at_x(dt, s.window.x0 + dt.translation().0)
+            at_x(dt, origin + dt.translation().0)
         })
         .collect();
     s.reset(period, &poses, false);
@@ -607,6 +683,10 @@ pub(super) mod tests {
     use rand::RngExt;
 
     pub(in crate::optimizer) fn fixture(sym: bool) -> Search {
+        fixture_with_slack(sym, None)
+    }
+
+    fn fixture_with_slack(sym: bool, slack: Option<f32>) -> Search {
         let inst = import_instance(
             &Importer::new(DEFAULT_SPARROW_CONFIG.cde_config, None, None),
             &ExtSPInstance {
@@ -634,7 +714,7 @@ pub(super) mod tests {
         )
         .unwrap();
         let p = 9.;
-        let mut s = Search::new(inst, p, sym, vec![0; 3]).unwrap();
+        let mut s = Search::new(inst, p, sym, vec![0; 3], slack).unwrap();
         let x = s.window.x0;
         s.reset(
             p,
@@ -656,8 +736,17 @@ pub(super) mod tests {
         let mut a = item.clone();
         let mut b = item.clone();
         a.transform_from(item, &dt.compose());
-        let wall = s.layout.container().outer_cd().bbox();
-        let mut value = if a.bbox().y_min <= wall.y_min || a.bbox().y_max >= wall.y_max {
+        let mut wall = s.layout.container().outer_cd().bbox();
+        if let Some(mm) = s.window.slack {
+            let half = (s.window.period + mm) / 2.;
+            wall.x_min = s.window.x0 - half;
+            wall.x_max = s.window.x0 + half;
+        }
+        let mut value = if a.bbox().y_min <= wall.y_min
+            || a.bbox().y_max >= wall.y_max
+            || a.bbox().x_min <= wall.x_min
+            || a.bbox().x_max >= wall.x_max
+        {
             quantify_collision_poly_container(&a, wall) * s.ct.container_collisions[i].weight
         } else {
             0.
@@ -735,12 +824,59 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn slack_scalar_oracle_at_walls_and_corners() {
+        for sym in [false, true] {
+            let mut s = fixture_with_slack(sym, Some(30.));
+            let x = s.window.x0;
+            let half = (s.window.period + 30.) / 2.;
+            // P=9, so even the samples just outside the walls need images
+            // several periods away. A corner pays exactly one wall penalty.
+            for (dx, y) in [
+                (0., 15.),
+                (-half - 1., 15.),
+                (half, 15.),
+                (0., 1.),
+                (-half, 1.),
+                (half + 1., 29.),
+            ] {
+                let dt = Dt::new(0., (x + dx, y));
+                s.place(0, dt);
+                s.row(0, 0);
+                s.ct.update_weights();
+                assert_eq!(s.poses[0], dt);
+                let expected = brute(&s, 0, dt);
+                let tracked = s.ct.get_weighted_loss(s.keys[0][0].0);
+                let mut eval = WrapEvaluator::new(&s, 0);
+                let SampleEval::Collision { loss } = eval.evaluate_sample(dt, None) else {
+                    panic!("missing self-contact");
+                };
+                for actual in [loss, tracked] {
+                    assert!(
+                        (actual - expected).abs() < 0.001 * expected,
+                        "{dt} {sym} {actual} {expected}"
+                    );
+                }
+                assert_eq!(
+                    eval.evaluate_sample(dt, Some(SampleEval::Clear { loss: 0. })),
+                    SampleEval::Invalid
+                );
+            }
+        }
+    }
+
+    #[test]
     fn incremental_matches_rebuild_and_rejects_increases() {
+        for slack in [None, Some(0.), Some(30.)] {
+            replay(slack);
+        }
+    }
+
+    fn replay(slack: Option<f32>) {
         let mut rng = Generator::seed_from_u64(45);
         for sym in [false, true] {
-            let mut s = fixture(sym);
+            let mut s = fixture_with_slack(sym, slack);
             let saved = s.poses.clone();
-            let mut rebuilt = fixture(sym);
+            let mut rebuilt = fixture_with_slack(sym, slack);
             let mut accepted = 0;
             for k in 0..60 {
                 let i = k % 3;
@@ -783,6 +919,12 @@ pub(super) mod tests {
                 assert_eq!(s.ct.pk_idx_map.len(), s.layout.placed_items().len());
             }
             assert!(accepted > 0 && accepted < 60);
+            if slack.is_none() {
+                // Seed 45, 60 proposals, recorded before introducing walls.
+                assert_eq!(accepted, if sym { 27 } else { 29 });
+                let expected = if sym { 16.695734 } else { 14.744127 };
+                assert_eq!(s.poses[2].translation().1, expected);
+            }
         }
     }
 

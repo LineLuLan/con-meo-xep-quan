@@ -16,6 +16,18 @@ fn run(
     error: Option<&str>,
     overrides: &[(&str, &str)],
 ) -> (String, String) {
+    run_wrap(input, sets, secs, symmetric, error, overrides, None)
+}
+
+fn run_wrap(
+    input: &str,
+    sets: &str,
+    secs: &str,
+    symmetric: bool,
+    error: Option<&str>,
+    overrides: &[(&str, &str)],
+    slack: Option<&str>,
+) -> (String, String) {
     let base = std::env::temp_dir().join(format!(
         "hpfn-wrap-{}-{:?}",
         std::process::id(),
@@ -33,6 +45,9 @@ fn run(
         .arg(&dst);
     if symmetric {
         cmd.arg("--symmetric");
+    }
+    if let Some(mm) = slack {
+        cmd.args(["--slack", mm]);
     }
     let start = Instant::now();
     let out = cmd.output().unwrap();
@@ -124,6 +139,58 @@ fn slant_period_below_box() {
     // A 1 mm normal gap on a 45 degree edge costs sqrt(2) horizontally.
     let (period, width) = worked(SLANT, false, 101.4..=102.5);
     assert!((width - 140.).abs() < 1e-5 && period < width);
+}
+
+#[test]
+fn slant_slack_limits_period_before_exact_shrink() {
+    // Parallel sides x-y=100 and x-y=P are (P-100)/sqrt(2) apart.
+    // At Sparrow's 1.01 gap P >= 101.42836. The 140 mm span also needs
+    // P+s >= 140+1.01, so the wall limits are 141.01 and 121.01.
+    // From s=40 on, self-contact dominates. The exact pass is unwalled.
+    for (mm, expected) in [
+        ("0", 141.01),
+        ("20", 121.01),
+        ("40", 101.42836),
+        ("80", 101.42836),
+    ] {
+        let (line, _) = run_wrap(SLANT, "1", "1", false, None, &[], Some(mm));
+        let period = value(&line, "period");
+        let width = value(&line, "box");
+        assert!((period - expected).abs() < 0.5, "{line}");
+        assert!((width - 140.).abs() < 1e-5, "{line}");
+        assert!(width - period <= mm.parse::<f64>().unwrap(), "{line}");
+    }
+}
+
+#[test]
+fn invalid_slack_preserves_output() {
+    for mm in ["-1", "NaN", "inf", "-inf"] {
+        run_wrap(RECT, "1", "1", false, Some("slack"), &[], Some(mm));
+    }
+}
+
+#[test]
+fn slack_limits_neighbor_overlap_in_exported_block() {
+    let paired = SLANT.replace("[0]", "[0,180]");
+    for sym in [false, true] {
+        for mm in ["0", "30", "200"] {
+            let (line, text) = run_wrap(&paired, "2", "0.3", sym, None, &[], Some(mm));
+            let layout: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let poses = layout["placements"].as_array().unwrap();
+            assert_eq!(poses.len(), 2);
+            let xs = poses
+                .iter()
+                .flat_map(|p| p["vertices"].as_array().unwrap())
+                .map(|v| v[0].as_f64().unwrap());
+            let width =
+                xs.clone().fold(f64::NEG_INFINITY, f64::max) - xs.fold(f64::INFINITY, f64::min);
+            assert!((value(&line, "box") - width).abs() < 1e-5, "{line}");
+            assert!(
+                width - value(&line, "period") <= mm.parse::<f64>().unwrap(),
+                "{line}"
+            );
+        }
+    }
 }
 
 #[test]
