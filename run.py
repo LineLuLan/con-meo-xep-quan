@@ -8,7 +8,7 @@ Task line:  tag | file | counts | jobs | arguments
   HPFN_X=1 in front of a command sets its environment
 Results: out/results.jsonl (one line per task) and out/<tag>.json (layout).
 """
-import base64, gzip, json, os, shlex, subprocess, threading, time
+import base64, gzip, json, os, shlex, subprocess, sys, threading, time
 from pathlib import Path
 
 lines = [l for l in gzip.decompress(base64.b64decode(os.environ["TASKS"])).decode().splitlines() if l.strip()]
@@ -33,7 +33,7 @@ def run(tag, file, counts, jobs, args):
         for part in args.split(" && "):
             cmd = ["./hpfn"] + [a.replace("{in}", str(src)).replace("{out2}", str(out / f"{tag}.2.json")).replace("{out}", str(out / f"{tag}.json")) for a in shlex.split(part) if not a.startswith("HPFN_")]
             env = dict(a.split("=", 1) for a in shlex.split(part) if a.startswith("HPFN_"))
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=6000, env=dict(os.environ, HPFN_DEBUG="1", RAYON_NUM_THREADS=str(jobs), **env))
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=6000, env={**os.environ, "HPFN_DEBUG": "1", "RAYON_NUM_THREADS": str(jobs), **env})
             so += r.stdout; se += r.stderr
             if r.returncode:
                 break
@@ -58,3 +58,6 @@ for th in ts:
     th.join()
 model = next((l.split(":")[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name")), "?") if os.path.exists("/proc/cpuinfo") else "?"
 print(f"shard {shard}: {len(mine)} tasks, {cpus} CPUs, {model}")
+bad = sum(json.loads(l)["rc"] == -1 for l in open(out / "results.jsonl"))
+if bad:
+    print(f"{bad} tasks did not start"); sys.exit(1)
