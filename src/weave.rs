@@ -24,6 +24,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum Start {
+    Lbf,
+    Pattern,
+    Mix,
+}
+
 #[derive(clap::Args)]
 pub struct Options {
     #[arg(long)]
@@ -36,6 +43,12 @@ pub struct Options {
     pub secs: f64,
     #[arg(long, default_value_t = 1)]
     pub threads: usize,
+    /// Mix alternates pattern and LBF within each cut and side.
+    #[arg(long, value_enum, default_value = "mix")]
+    pub start: Start,
+    /// Shared cuts. Zero gives each lane a private cut and both ends.
+    #[arg(long, default_value_t = 0)]
+    pub cuts: usize,
     #[arg(long, default_value_t = StripJob::default().seed)]
     pub seed: u64,
     #[arg(long, default_value_t = 350.)]
@@ -148,6 +161,33 @@ fn turned_limits(inst: &Instance) -> Instance {
     right
 }
 
+fn pattern_images(
+    inst: &Instance,
+    first: &Solution,
+    period: f64,
+    demand: &[usize],
+) -> Vec<Placement> {
+    let mut types = vec![Vec::new(); demand.len()];
+    for mut p in first.placements.iter().cloned() {
+        p.tx -= period;
+        // A turned representative can be exactly one period from the cut.
+        if reference(inst, &p) >= 0. {
+            p.tx -= period;
+        }
+        types[p.type_idx].push((reference(inst, &p), p));
+    }
+    let mut free = Vec::with_capacity(demand.iter().sum());
+    for (images, &count) in types.iter_mut().zip(demand) {
+        images.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for i in 0..count {
+            let mut p = images[i % images.len()].1.clone();
+            p.tx -= (i / images.len()) as f64 * period;
+            free.push(p);
+        }
+    }
+    free
+}
+
 struct End<'a> {
     inst: &'a Instance,
     demand: &'a [usize],
@@ -158,6 +198,7 @@ impl End<'_> {
     fn search(
         &self,
         first: &Solution,
+        pattern: bool,
         seed: u64,
         start: Instant,
         end: Instant,
@@ -181,30 +222,33 @@ impl End<'_> {
             *qty = n;
         }
         let origin = shift(&job);
+        let convert = |p: &Placement, x: f64| {
+            let dt = Dt::new(p.theta as f32, (x as f32, (p.ty + origin) as f32));
+            let item = sp.item(p.type_idx);
+            (
+                p.type_idx,
+                ext_to_int_transformation(&dt, &item.shape_orig().pre_transform),
+            )
+        };
+        let pattern = pattern.then(|| {
+            pattern_images(inst, first, self.period, self.demand)
+                .iter()
+                .map(|p| convert(p, p.tx))
+                .collect()
+        });
         // Sample centres reach D past the cut, vertices at most 2D.
         // Include every image with reference through 3D, even for m=1.
         let horizon = 3. * f64::from(ends::diameter(&sp));
         let mut frozen = Vec::new();
         for p in &first.placements {
-            let item = sp.item(p.type_idx);
             let last = ((horizon - reference(inst, p)) / self.period).floor() as i64;
             for k in 0..=last {
-                let dt = Dt::new(
-                    p.theta as f32,
-                    (
-                        (p.tx + k as f64 * self.period) as f32,
-                        (p.ty + origin) as f32,
-                    ),
-                );
-                frozen.push((
-                    p.type_idx,
-                    ext_to_int_transformation(&dt, &item.shape_orig().pre_transform),
-                ));
+                frozen.push(convert(p, p.tx + k as f64 * self.period));
             }
         }
         let result = ends::optimize(
             sp,
-            frozen,
+            ends::Images { frozen, pattern },
             ((floor + origin) as f32).next_up(),
             &cfg,
             Generator::seed_from_u64(seed),
@@ -223,6 +267,76 @@ impl End<'_> {
         }
         Ok((x - trim, sol))
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side {
+    Left,
+    Right,
+    Both,
+}
+
+#[derive(Clone, Copy)]
+struct Job {
+    group: usize,
+    side: Side,
+    pattern: bool,
+}
+
+fn assignment(lane: usize, cuts: usize, start: Start) -> Job {
+    let (group, side, round) = if cuts == 0 {
+        (lane, Side::Both, 0)
+    } else {
+        let side = if lane.is_multiple_of(2) {
+            Side::Left
+        } else {
+            Side::Right
+        };
+        (lane / 2 % cuts, side, lane / 2 / cuts)
+    };
+    let pattern = match start {
+        Start::Lbf => false,
+        Start::Pattern => true,
+        Start::Mix => round.is_multiple_of(2),
+    };
+    Job {
+        group,
+        side,
+        pattern,
+    }
+}
+
+struct Candidate {
+    lane: usize,
+    length: f64,
+    solution: Solution,
+}
+
+type Group = [Vec<Candidate>; 2];
+
+fn pairs(groups: &mut [Group], middle: f64) -> Vec<(usize, &Candidate, &Candidate)> {
+    for side in groups.iter_mut().flatten() {
+        side.sort_by(|a, b| a.length.total_cmp(&b.length).then(a.lane.cmp(&b.lane)));
+    }
+    let mut pairs: Vec<_> = groups
+        .iter()
+        .enumerate()
+        .filter_map(|(i, [l, r])| Some((i, l.first()?, r.first()?)))
+        .collect();
+    let total = |l: &Candidate, r: &Candidate| l.length + middle + r.length;
+    if let Some(&(i, l, r)) = pairs.iter().min_by(|(_, a, b), (_, c, d)| {
+        total(a, b)
+            .total_cmp(&total(c, d))
+            .then(a.lane.cmp(&c.lane))
+    }) {
+        if let Some(second) = groups[i][0].get(1) {
+            pairs.push((i, second, r));
+        }
+        if let Some(second) = groups[i][1].get(1) {
+            pairs.push((i, l, second));
+        }
+    }
+    pairs
 }
 
 struct Sheet {
@@ -247,18 +361,56 @@ struct Plan<'a> {
 }
 
 impl Plan<'_> {
-    fn lane(&self, lane: usize, cut: f64, mut rng: Generator) -> Result<Sheet, String> {
+    fn lane(
+        &self,
+        lane: usize,
+        job: Job,
+        cut: f64,
+        mut rng: Generator,
+    ) -> Result<[Option<Candidate>; 2], String> {
         let inst = self.ends[0].inst;
         let period = self.opts.period;
         let first = representatives(inst, self.cell, period, cut);
-        let half = self.start + self.budget / 2;
-        let (left, mut sol) = self.ends[0].search(&first, rng.next_u64(), self.start, half)?;
-        let (right, tail) = self.ends[1].search(
-            &turn(inst, &first, period),
-            rng.next_u64(),
-            half,
-            self.start + self.budget,
-        )?;
+        let stop = self.start + self.budget;
+        let split = match job.side {
+            Side::Left => stop,
+            Side::Right => self.start,
+            Side::Both => self.start + self.budget / 2,
+        };
+        let candidate = |(length, solution)| Candidate {
+            lane,
+            length,
+            solution,
+        };
+        let mut results = [None, None];
+        if job.side != Side::Right {
+            results[0] = Some(candidate(self.ends[0].search(
+                &first,
+                job.pattern,
+                rng.next_u64(),
+                self.start,
+                split,
+            )?));
+        }
+        if job.side != Side::Left {
+            let right = turn(inst, &first, period);
+            results[1] = Some(candidate(self.ends[1].search(
+                &right,
+                job.pattern,
+                rng.next_u64(),
+                split,
+                stop,
+            )?));
+        }
+        Ok(results)
+    }
+
+    fn sheet(&self, cut: f64, head: &Candidate, tail: &Candidate) -> Sheet {
+        let inst = self.ends[0].inst;
+        let period = self.opts.period;
+        let first = representatives(inst, self.cell, period, cut);
+        let (left, right) = (head.length, tail.length);
+        let mut sol = head.solution.clone();
         let copies = self.middle / self.opts.sets;
         let length = left + f64::from(copies) * period + right;
         let mut mid = repeat(&first, period, copies);
@@ -266,20 +418,21 @@ impl Plan<'_> {
             p.tx += left;
         }
         sol.placements.append(&mut mid.placements);
-        sol.placements.extend(turn(inst, &tail, length).placements);
+        sol.placements
+            .extend(turn(inst, &tail.solution, length).placements);
         let mut counts = vec![0usize; inst.types().len()];
         for p in &mut sol.placements {
             let count = &mut counts[p.type_idx];
             p.set_id = (*count % self.opts.target as usize) as u32 + 1;
             *count += 1;
         }
-        Ok(Sheet {
-            lane,
+        Sheet {
+            lane: head.lane,
             left,
             right,
             length,
             solution: sol,
-        })
+        }
     }
 }
 
@@ -287,6 +440,12 @@ fn checked(inst: &Instance, sol: &Solution, target: u32) -> Option<String> {
     let text = emit(inst, sol);
     let r = validate(inst, &text, Mode::Strict).ok()?;
     (r.ne == 0 && r.n_valid == target as usize).then_some(text)
+}
+
+fn squeeze_jobs(count: usize) -> Vec<(usize, usize)> {
+    (0..VARIANTS.len())
+        .flat_map(|v| (0..count).map(move |i| (i, v)))
+        .collect()
 }
 
 fn finish(inst: &Instance, sheets: &[Sheet], opts: &Options, until: Instant, out: &mut Outcome) {
@@ -298,11 +457,11 @@ fn finish(inst: &Instance, sheets: &[Sheet], opts: &Options, until: Instant, out
             return;
         }
     }
-    let jobs: Vec<_> = sheets
+    let eligible: Vec<_> = sheets
         .iter()
         .filter(|s| s.length > inst.l && s.length <= inst.l * (1. + opts.squeeze_max))
-        .flat_map(|s| VARIANTS.iter().map(move |v| (&s.solution, v.options())))
         .collect();
+    let jobs = squeeze_jobs(eligible.len());
     for batch in jobs.chunks(opts.threads) {
         if Instant::now() >= until {
             break;
@@ -310,9 +469,11 @@ fn finish(inst: &Instance, sheets: &[Sheet], opts: &Options, until: Instant, out
         let results = thread::scope(|scope| {
             let handles: Vec<_> = batch
                 .iter()
-                .map(|(sol, options)| {
+                .map(|&(i, v)| {
+                    let sol = &eligible[i].solution;
+                    let options = VARIANTS[v].options();
                     scope.spawn(move || {
-                        squeeze(inst, sol, inst.l, options, &|| Instant::now() >= until)
+                        squeeze(inst, sol, inst.l, &options, &|| Instant::now() >= until)
                     })
                 })
                 .collect();
@@ -345,6 +506,9 @@ pub fn search_from(
         .map_err(|e| format!("--squeeze-secs: {e}"))?;
     if budget.is_zero() || opts.threads == 0 {
         return Err("--secs and --threads must be positive".into());
+    }
+    if opts.cuts > opts.threads / 2 {
+        return Err("2 * --cuts must not exceed --threads".into());
     }
     let stop = start.checked_add(budget).ok_or("--secs out of range")?;
     stop.checked_add(extra)
@@ -392,41 +556,67 @@ pub fn search_from(
         budget,
     };
     let debug = std::env::var("HPFN_DEBUG").as_deref() == Ok("1");
-    let mut sheets = thread::scope(|scope| {
+    let middle_length = f64::from(middle / opts.sets) * opts.period;
+    let mut cuts = vec![0.];
+    if opts.cuts > 0 {
+        let mut rng = Generator::seed_from_u64(opts.seed);
+        while cuts.len() < opts.cuts {
+            let cut = rng.random_range(0.0..opts.period);
+            if !cuts.contains(&cut) {
+                cuts.push(cut);
+            }
+        }
+    }
+    let mut groups = thread::scope(|scope| {
         let plan = &plan;
         let mut seeds = Generator::seed_from_u64(opts.seed);
         let lanes: Vec<_> = (0..opts.threads)
             .map(|lane| {
                 let mut rng = Generator::seed_from_u64(seeds.next_u64());
-                let cut = if lane == 0 {
-                    0.
-                } else {
-                    rng.random_range(0.0..opts.period)
-                };
-                (lane, cut, scope.spawn(move || plan.lane(lane, cut, rng)))
+                let job = assignment(lane, opts.cuts, opts.start);
+                if opts.cuts == 0 && lane != 0 {
+                    cuts.push(rng.random_range(0.0..opts.period));
+                }
+                let cut = cuts[job.group];
+                (
+                    lane,
+                    job,
+                    cut,
+                    scope.spawn(move || plan.lane(lane, job, cut, rng)),
+                )
             })
             .collect();
-        let mut sheets = Vec::new();
-        for (lane, cut, handle) in lanes {
-            match handle.join().unwrap() {
-                Ok(sheet) => {
-                    if debug {
-                        eprintln!(
-                            "weave lane={lane} cut={cut} left={} right={} total={}",
-                            sheet.left, sheet.right, sheet.length
-                        );
-                    }
-                    sheets.push(sheet);
-                }
-                Err(e) => {
-                    if debug {
-                        eprintln!("weave lane={lane} cut={cut} left=- right=- total=- {e}");
-                    }
+        let mut groups: Vec<Group> = (0..cuts.len()).map(|_| Group::default()).collect();
+        for (lane, job, cut, handle) in lanes {
+            let result = handle.join().unwrap();
+            if debug {
+                let side = match job.side {
+                    Side::Both => "both",
+                    Side::Left => "left",
+                    Side::Right => "right",
+                };
+                let start = if job.pattern { "pattern" } else { "lbf" };
+                let length = |i: usize| result.as_ref().ok()?[i].as_ref().map(|s| s.length);
+                let (left, right) = (length(0), length(1));
+                let total = left.zip(right).map(|(l, r)| l + middle_length + r);
+                let [left, right, total] =
+                    [left, right, total].map(|x| x.map_or_else(|| "-".into(), |x| x.to_string()));
+                eprintln!(
+                    "weave lane={lane} cut={cut} side={side} start={start} left={left} right={right} total={total}"
+                );
+            }
+            if let Ok(results) = result {
+                for (side, candidate) in groups[job.group].iter_mut().zip(results) {
+                    side.extend(candidate);
                 }
             }
         }
-        sheets
+        groups
     });
+    let mut sheets: Vec<_> = pairs(&mut groups, middle_length)
+        .into_iter()
+        .map(|(i, l, r)| plan.sheet(cuts[i], l, r))
+        .collect();
     rank(&mut sheets);
     let mut out = Outcome {
         middle,
@@ -447,6 +637,142 @@ pub fn search_from(
 mod tests {
     use super::*;
     use crate::io::parse_instance;
+
+    #[test]
+    fn pattern_images_are_nearest_and_clear() {
+        use crate::squeeze::{Body, Snapshot};
+        let inst = parse_instance(
+            r#"{"L":1000,"W":50,"pieces":[
+                {"id":"a","quantity":2,"radius":3},
+                {"id":"b","quantity":1,"vertices":[[3,0],[13,0],[3,4]]}]}"#,
+        )
+        .unwrap();
+        let cell = Solution {
+            placements: [(0, 10., 10.), (0, 60., 10.), (1, 75., 25.)]
+                .map(|(type_idx, tx, ty)| Placement {
+                    type_idx,
+                    tx,
+                    ty,
+                    theta: 0.,
+                    set_id: 1,
+                })
+                .to_vec(),
+        };
+        let refs = |poses: &[Placement], i| {
+            poses
+                .iter()
+                .filter(|p| p.type_idx == i)
+                .map(|p| reference(&inst, p))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            refs(&pattern_images(&inst, &cell, 100., &[3, 0]), 0),
+            [-40., -90., -140.]
+        );
+        let mut rng = Generator::seed_from_u64(41);
+        for trial in 0..150 {
+            let cut = if trial == 0 {
+                10.
+            } else {
+                rng.random_range(0.0..100.)
+            };
+            let first = representatives(&inst, &cell, 100., cut);
+            let demand = [rng.random_range(0..9), rng.random_range(0..6)];
+            for base in [&first, &turn(&inst, &first, 100.)] {
+                let free = pattern_images(&inst, base, 100., &demand);
+                for (i, &n) in demand.iter().enumerate() {
+                    let mut expected = Vec::new();
+                    for x in refs(&base.placements, i) {
+                        for k in 1..=n + 1 {
+                            let r = x - k as f64 * 100.;
+                            if r < 0. {
+                                expected.push(r);
+                            }
+                        }
+                    }
+                    expected.sort_by(|a, b| b.total_cmp(a));
+                    let got = refs(&free, i);
+                    assert_eq!(got.len(), n);
+                    for (x, y) in got.iter().zip(expected) {
+                        assert!(*x < 0. && (x - y).abs() < 1e-10);
+                    }
+                }
+                let frozen = repeat(base, 100., 3);
+                let shapes: Vec<_> = free
+                    .iter()
+                    .chain(&frozen.placements)
+                    .enumerate()
+                    .map(|(i, p)| Snapshot::new(i, &Body::new(&inst, p, 1.)))
+                    .collect();
+                for (i, a) in shapes.iter().enumerate() {
+                    assert!(shapes[..i].iter().all(|b| a.distance(b) >= inst.gap));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pair_independent_ends_with_failures_and_ties() {
+        let end = |lane, length| Candidate {
+            lane,
+            length,
+            solution: Solution::default(),
+        };
+        for reverse in [false, true] {
+            // Lane 2 failed. Pairing by round produces 11 or 10 instead of 3.
+            let mut groups = vec![
+                [
+                    vec![end(0, 9.), end(4, 1.), end(8, 1.)],
+                    vec![end(1, 2.), end(5, 9.)],
+                ],
+                [vec![], vec![end(3, 1.)]],
+                [vec![end(6, 3.), end(10, 5.)], vec![end(7, 2.)]],
+                [vec![end(12, 1.)], vec![]],
+            ];
+            if reverse {
+                for side in groups.iter_mut().flatten() {
+                    side.reverse();
+                }
+            }
+            let got: Vec<_> = pairs(&mut groups, 100.)
+                .into_iter()
+                .map(|(i, l, r)| (i, l.lane, r.lane, l.length + r.length))
+                .collect();
+            assert_eq!(
+                got,
+                [(0, 4, 1, 3.), (2, 6, 7, 5.), (0, 8, 1, 3.), (0, 4, 5, 10.)]
+            );
+        }
+    }
+
+    #[test]
+    fn mix_alternates_per_job() {
+        for lane in 0..12 {
+            let job = assignment(lane, 2, Start::Mix);
+            assert_eq!(job.group, lane % 4 / 2);
+            assert_eq!(
+                job.side,
+                if lane % 2 == 0 {
+                    Side::Left
+                } else {
+                    Side::Right
+                }
+            );
+            assert_eq!(job.pattern, lane / 4 != 1);
+            let old = assignment(lane, 0, Start::Lbf);
+            assert_eq!(
+                (old.group, old.side, old.pattern),
+                (lane, Side::Both, false)
+            );
+        }
+    }
+
+    #[test]
+    fn squeeze_visits_ranked_sheets_before_repeat_variants() {
+        let jobs = squeeze_jobs(3);
+        assert_eq!(&jobs[..5], &[(0, 0), (1, 0), (2, 0), (0, 1), (1, 1)]);
+        assert_eq!(jobs.len(), 3 * VARIANTS.len());
+    }
 
     #[test]
     fn scattered_images_at_random_cuts_and_exact_ties() {

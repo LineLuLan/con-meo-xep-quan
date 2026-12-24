@@ -16,6 +16,18 @@ fn run(
     code: i32,
     reason: &str,
 ) -> String {
+    run_with(input, cell, period, target, end, (code, reason), &[]).0
+}
+
+fn run_with(
+    input: &str,
+    cell: &str,
+    period: &str,
+    target: u32,
+    end: &str,
+    (code, reason): (i32, &str),
+    args: &[&str],
+) -> (String, String) {
     let base = std::env::temp_dir().join(format!(
         "hpfn-weave-{}-{:?}",
         std::process::id(),
@@ -27,8 +39,13 @@ fn run(
     fs::write(&src, input).unwrap();
     fs::write(&pattern, cell).unwrap();
     fs::write(&dst, "untouched").unwrap();
+    let threads = args
+        .windows(2)
+        .find(|a| a[0] == "--threads")
+        .map_or("2", |a| a[1]);
     let start = Instant::now();
-    let out = Command::new(env!("CARGO_BIN_EXE_hpfn"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hpfn"));
+    command
         .env("HPFN_DEBUG", "1")
         .arg("weave")
         .arg(&src)
@@ -42,17 +59,16 @@ fn run(
             &target.to_string(),
             "--end-mm",
             end,
-            "--threads",
-            "2",
-            "--secs",
-            "0.6",
             "--squeeze-secs",
             "0.5",
-            "-o",
-        ])
-        .arg(&dst)
-        .output()
-        .unwrap();
+        ]);
+    if !args.contains(&"--threads") {
+        command.args(["--threads", threads]);
+    }
+    if !args.contains(&"--secs") {
+        command.args(["--secs", "0.6"]);
+    }
+    let out = command.args(args).arg("-o").arg(&dst).output().unwrap();
     assert!(start.elapsed().as_secs_f64() < 6.1);
     let text = fs::read_to_string(&dst).unwrap();
     for path in [src, pattern, dst] {
@@ -62,6 +78,11 @@ fn run(
     let err = String::from_utf8(out.stderr).unwrap();
     assert_eq!(out.status.code(), Some(code), "{line} {err}");
     assert!(err.contains(reason), "{err}");
+    if code == 2 {
+        assert_eq!(text, "untouched");
+        assert!(line.is_empty());
+        return (line, err);
+    }
     assert_eq!(line.lines().count(), 1, "{line}");
     assert!(
         line.starts_with(&format!("weave: target={target} ")),
@@ -70,9 +91,11 @@ fn run(
     assert!(line.contains(&format!(" fits={} ", code == 0)), "{line}");
     if code != 1 {
         let lanes: Vec<_> = err.lines().filter(|l| l.contains("cut=")).collect();
-        assert_eq!(lanes.len(), 2, "{err}");
-        assert!(lanes[0].contains("lane=0") && lanes[1].contains("lane=1"));
-        assert!(line.contains(" lanes=2 "));
+        assert_eq!(lanes.len(), threads.parse::<usize>().unwrap(), "{err}");
+        for (i, lane) in lanes.iter().enumerate() {
+            assert!(lane.starts_with(&format!("weave lane={i} ")));
+        }
+        assert!(line.contains(&format!(" lanes={threads} ")));
     }
     if code == 0 {
         let r = validate(&parse_instance(input).unwrap(), &text, Mode::Strict).unwrap();
@@ -93,13 +116,130 @@ fn run(
     } else {
         assert_eq!(text, "untouched");
     }
-    line
+    (line, err)
 }
 
 fn number(line: &str, key: &str) -> f64 {
     line.split_whitespace()
         .find_map(|s| s.strip_prefix(key)?.strip_prefix('=')?.parse().ok())
         .unwrap()
+}
+
+#[test]
+fn pattern_lanes_share_cut_and_close_both_ends() {
+    let (line, err) = run_with(
+        SLANT,
+        CELL,
+        "101.43",
+        5,
+        "100",
+        (0, ""),
+        &["--cuts", "1", "--start", "pattern"],
+    );
+    let lanes: Vec<_> = err
+        .lines()
+        .filter(|l| l.starts_with("weave lane="))
+        .collect();
+    assert!(lanes[0].starts_with("weave lane=0 cut=0 side=left start=pattern left="));
+    assert!(lanes[0].ends_with(" right=- total=-"));
+    assert!(lanes[1].starts_with("weave lane=1 cut=0 side=right start=pattern left=- right="));
+    assert!(lanes[1].ends_with(" total=-"));
+    assert!(line.trim_end().ends_with(" cuts=1"));
+    let total = number(lanes[0], "left") + 3. * 101.43 + number(lanes[1], "right");
+    assert!((total - number(&line, "length")).abs() < 1e-6);
+}
+
+#[test]
+fn private_lbf_lanes_keep_seeded_cuts() {
+    use rand::{Rng, RngExt, SeedableRng, rngs::Xoshiro256PlusPlus as Generator};
+    let (line, err) = run_with(
+        SLANT,
+        CELL,
+        "101.43",
+        5,
+        "100",
+        (0, ""),
+        &["--cuts", "0", "--start", "lbf", "--seed", "17"],
+    );
+    assert!(line.trim_end().ends_with(" cuts=0"));
+    let mut seeds = Generator::seed_from_u64(17);
+    for (i, lane) in err
+        .lines()
+        .filter(|l| l.starts_with("weave lane="))
+        .enumerate()
+    {
+        let mut rng = Generator::seed_from_u64(seeds.next_u64());
+        let cut = if i == 0 {
+            0.
+        } else {
+            rng.random_range(0.0..101.43)
+        };
+        assert_eq!(number(lane, "cut"), cut);
+        assert!(lane.contains(" side=both start=lbf "));
+        let length = number(lane, "left") + 3. * 101.43 + number(lane, "right");
+        assert_eq!(number(lane, "total"), length);
+    }
+}
+
+#[test]
+fn expired_lbf_lanes_preserve_pattern_pair() {
+    // At the deadline LBF cannot place its first piece. The two pattern
+    // starts have zero initial loss and need no moves to pass separation.
+    let input = r#"{"L":100,"W":30,"pieces":[{"id":"c","quantity":1,"radius":2}]}"#;
+    let cell = r#"{"placements":[{"piece_id":"c","set_id":1,"center":[5,10]}]}"#;
+    let (line, err) = run_with(
+        input,
+        cell,
+        "20",
+        5,
+        "20",
+        (0, ""),
+        &["--cuts", "1", "--threads", "4", "--secs", "0.000000001"],
+    );
+    assert_eq!(err.matches("start=pattern").count(), 2);
+    assert_eq!(err.matches("start=lbf left=- right=- total=-").count(), 2);
+    assert!((number(&line, "length") - 84.).abs() < 0.001);
+}
+
+#[test]
+fn expired_lanes_leave_no_sheet() {
+    let (line, err) = run_with(
+        SLANT,
+        CELL,
+        "101.43",
+        5,
+        "100",
+        (3, ""),
+        &["--cuts", "1", "--start", "lbf", "--secs", "0.000000001"],
+    );
+    assert!(line.contains(" length=- "));
+    assert_eq!(err.matches("left=- right=- total=-").count(), 2);
+}
+
+#[test]
+fn too_many_cuts() {
+    run_with(
+        SLANT,
+        CELL,
+        "101.43",
+        5,
+        "100",
+        (1, "--cuts"),
+        &["--cuts", "2"],
+    );
+}
+
+#[test]
+fn unknown_start() {
+    run_with(
+        SLANT,
+        CELL,
+        "101.43",
+        5,
+        "100",
+        (2, "invalid value"),
+        &["--start", "other"],
+    );
 }
 
 #[test]

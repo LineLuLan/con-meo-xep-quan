@@ -66,11 +66,56 @@ pub fn diameter(inst: &SPInstance) -> f32 {
         .fold(0., f32::max)
 }
 
-/// Frozen poses use cut-relative x and regular strip y. The returned
-/// period is the cut coordinate in the same strip frame as the free poses.
+/// Both lists use cut-relative x and regular strip y. None selects LBF.
+pub struct Images {
+    pub frozen: Vec<(usize, Dt)>,
+    pub pattern: Option<Vec<(usize, Dt)>>,
+}
+
+fn shifted(dt: Dt, width: f32) -> Dt {
+    let (x, y) = dt.translation();
+    Dt::new(dt.rotation(), (width + x, y)).with_reflection(dt.reflected)
+}
+
+// Search the ordered bits of nonnegative f32 widths. Testing the translated
+// proxy accounts for rounding both at the cut and at the wall.
+fn pattern_width(inst: &SPInstance, free: &[(usize, Dt)], floor: f32) -> f32 {
+    let wall = inst.base_strip.shape_modify_config.offset.unwrap_or(0.);
+    let mut width = floor;
+    for &(idx, dt) in free {
+        let original = inst.item(idx).shape_cd().as_ref();
+        let mut shape = original.clone();
+        let mut clear = |x| {
+            shape
+                .transform_from(original, &shifted(dt, x).compose())
+                .bbox()
+                .x_min
+                > wall
+        };
+        if !clear(width) {
+            let mut lo = width.to_bits();
+            let mut hi = (wall + original.diameter() - dt.translation().0)
+                .max(width)
+                .next_up()
+                .to_bits();
+            while hi - lo > 1 {
+                let mid = lo.midpoint(hi);
+                if clear(f32::from_bits(mid)) {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            width = f32::from_bits(hi);
+        }
+    }
+    width
+}
+
+/// The returned period is the cut coordinate in the strip frame of the free poses.
 pub fn optimize(
     mut inst: SPInstance,
-    frozen: Vec<(usize, Dt)>,
+    Images { frozen, pattern }: Images,
     floor: f32,
     cfg: &SparrowConfig,
     mut rng: Generator,
@@ -78,25 +123,34 @@ pub fn optimize(
     end: Instant,
 ) -> anyhow::Result<wrap::ResultBlock> {
     let diameter = diameter(&inst);
-    let mut left = 0_f32;
-    for &(idx, dt) in &frozen {
-        let original = inst.item(idx).shape_cd().as_ref();
-        let mut shape = original.clone();
-        left = left.min(shape.transform_from(original, &dt.compose()).bbox().x_min);
-    }
     // A long piece can exceed the width inferred from the free area.
     inst.base_strip.width = inst.base_strip.width.max(diameter * 2.);
-    let initial = LBFBuilder::new(
-        inst.clone(),
-        Generator::seed_from_u64(rng.next_u64()),
-        LBF_SAMPLE_CONFIG,
-    )?
-    .construct_until(|| Instant::now() >= end)?
-    .prob;
-    let items = initial.layout().placed_items();
-    let indices = items.values().map(|p| p.item().idx()).collect();
-    let poses: Vec<_> = items.values().map(|p| p.d_transf()).collect();
-    let width = initial.strip_width() - left;
+    let (width, indices, poses): (_, Vec<_>, Vec<_>) = if let Some(free) = pattern {
+        let width = pattern_width(&inst, &free, floor);
+        let (indices, poses) = free
+            .into_iter()
+            .map(|(i, dt)| (i, shifted(dt, width)))
+            .unzip();
+        (width, indices, poses)
+    } else {
+        let mut left = 0_f32;
+        for &(idx, dt) in &frozen {
+            let original = inst.item(idx).shape_cd().as_ref();
+            let mut shape = original.clone();
+            left = left.min(shape.transform_from(original, &dt.compose()).bbox().x_min);
+        }
+        let initial = LBFBuilder::new(
+            inst.clone(),
+            Generator::seed_from_u64(rng.next_u64()),
+            LBF_SAMPLE_CONFIG,
+        )?
+        .construct_until(|| Instant::now() >= end)?
+        .prob;
+        let items = initial.layout().placed_items();
+        let indices = items.values().map(|p| p.item().idx()).collect();
+        let poses = items.values().map(|p| p.d_transf()).collect();
+        (initial.strip_width() - left, indices, poses)
+    };
     let mut s = Search::with_edge(inst, width, indices, Edge { frozen, diameter })?;
     s.reset(width, &poses, false);
     let transition = (start + cfg.expl_cfg.time_limit).min(end);
@@ -136,6 +190,24 @@ mod tests {
         );
         s.ct.update_weights();
         s
+    }
+
+    #[test]
+    fn wrap_pattern_width_is_first_clear_float() {
+        let mut s = fixture();
+        let free = [
+            (0, Dt::new(0.31, (-41.3, 11.))),
+            (0, Dt::new(0., (-12., 19.))),
+        ];
+        let width = pattern_width(&s.inst, &free, 1.);
+        let wall = s.layout.container().outer_cd().bbox().x_min;
+        for x in [width, width.next_down()] {
+            s.reset(x, &free.map(|(_, dt)| shifted(dt, x)), false);
+            let clear = s.keys[..2]
+                .iter()
+                .all(|keys| s.layout.placed_items()[keys[0].0].shape().bbox().x_min > wall);
+            assert_eq!(clear, x == width);
+        }
     }
 
     #[test]

@@ -783,15 +783,19 @@ fn run(action: Action, start: Instant) -> Result<bool, String> {
             })();
             let empty = hpfn::weave::Outcome::default();
             let r = result.as_ref().unwrap_or(&empty);
-            let [length, left, right] = r.lengths.unwrap_or([f64::INFINITY; 3]);
+            let [length, left, right] = r.lengths.map_or_else(
+                || ["-"; 3].map(String::from),
+                |values| values.map(|x| format!("{x:.6}")),
+            );
             let squeezed = r.squeezed.map_or_else(|| "-".into(), |x| format!("{x:.6}"));
             println!(
-                "weave: target={} middle={} lanes={} length={length:.6} left={left:.6} right={right:.6} squeezed={squeezed} fits={} elapsed={:.3}",
+                "weave: target={} middle={} lanes={} length={length} left={left} right={right} squeezed={squeezed} fits={} elapsed={:.3} cuts={}",
                 options.target,
                 r.middle,
                 options.threads,
                 r.output.is_some(),
-                start.elapsed().as_secs_f64()
+                start.elapsed().as_secs_f64(),
+                options.cuts
             );
             if let Some(text) = result?.output {
                 write(&output, &text)?;
