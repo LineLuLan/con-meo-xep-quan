@@ -1,0 +1,741 @@
+//! Periodic guided local search. A row belongs to an orbit, never to a
+//! transient layout key. Keep this research path independent of optimize().
+//! Exact acceptance belongs to HPFN. Check throughput on larger blocks
+//! before integration, especially when many translations fit in the window.
+use super::{
+    compress::{SplitSequence, split_position},
+    lbf::LBFBuilder,
+    separator::{SeparatorConfig, image},
+};
+use crate::{
+    config::{ExplorationConfig, ShrinkDecayStrategy, SparrowConfig},
+    consts::LBF_SAMPLE_CONFIG,
+    eval::wrap_evaluator::WrapEvaluator,
+    quantify::{
+        quantify_collision_poly_container, quantify_collision_poly_poly, tracker::CollisionTracker,
+    },
+    sample::{search::search_in, uniform_sampler::convert_sample_to_closest_feasible},
+};
+use jagua_rs::{
+    entities::{Layout, PItemKey},
+    geometry::{
+        DTransformation as Dt,
+        geo_traits::{CollidesWith, TransformableFrom},
+        primitives::{Rect, SPolygon},
+    },
+    probs::spp::entities::{SPInstance, SPPlacement, SPProblem, SPSolution, Strip},
+};
+use rand::{
+    Rng, SeedableRng,
+    prelude::{Distribution, IteratorRandom, SliceRandom},
+    rngs::Xoshiro256PlusPlus as Generator,
+};
+use rand_distr::Normal;
+use std::time::Instant;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Window {
+    pub x0: f32,
+    pub period: f32,
+    pub symmetric: bool,
+    mirror: Strip,
+    radius: f32,
+}
+
+fn at_x(dt: Dt, x: f32) -> Dt {
+    Dt::new(dt.rotation(), (x, dt.translation().1)).with_reflection(dt.reflected)
+}
+
+impl Window {
+    pub fn wrap(self, dt: Dt) -> Dt {
+        let x = dt.translation().0;
+        if x >= self.x0 && x < self.x0 + self.period {
+            return dt;
+        }
+        let wrapped = self.x0 + (x - self.x0).rem_euclid(self.period);
+        at_x(
+            dt,
+            if wrapped < self.x0 + self.period {
+                wrapped
+            } else {
+                self.x0
+            },
+        )
+    }
+
+    // Solve [lo, hi] intersect [left + mP, right + mP]. A small pad
+    // covers the rounding of the rotated box and the final translation.
+    // The factor is used only on the diagonal. Negative translations
+    // duplicate positive ones, while a half-turn is its own inverse.
+    pub fn images(
+        self,
+        dt: Dt,
+        b: Rect,
+        query: Option<Rect>,
+        mut visit: impl FnMut(Dt, f32) -> bool,
+    ) -> bool {
+        let (lo, hi) = query.map_or(
+            (self.x0 - self.radius, self.x0 + self.period + self.radius),
+            |q| (q.x_min, q.x_max),
+        );
+        let pad = 8. * f32::EPSILON * (self.x0 + self.period + self.mirror.fixed_height);
+        for turn in [false, true] {
+            if turn && !self.symmetric {
+                break;
+            }
+            let (base, left, right) = if turn {
+                let w = self.mirror.width;
+                if let Some(q) = query
+                    && (self.mirror.fixed_height - b.y_max > q.y_max + pad
+                        || self.mirror.fixed_height - b.y_min < q.y_min - pad)
+                {
+                    continue;
+                }
+                (image(dt, &self.mirror), w - b.x_max, w - b.x_min)
+            } else {
+                (dt, b.x_min, b.x_max)
+            };
+            let mut first = ((lo - right - pad) / self.period).ceil() as i32;
+            if !turn && query.is_some() {
+                first = first.max(1);
+            }
+            let last = ((hi - left + pad) / self.period).floor() as i32;
+            for m in first..=last {
+                let factor = if turn {
+                    0.5
+                } else if m > 0 {
+                    1.
+                } else {
+                    0.
+                };
+                let copy = at_x(base, base.translation().0 + m as f32 * self.period);
+                if visit(copy, factor) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+pub(crate) fn overlap(a: &SPolygon, b: &SPolygon) -> bool {
+    a.bbox().collides_with(&b.bbox())
+        && (a.collides_with(&b.poi().center)
+            || b.collides_with(&a.poi().center)
+            || a.edge_iter()
+                .any(|e| b.edge_iter().any(|f| e.collides_with(&f))))
+}
+
+pub(crate) struct Search {
+    inst: SPInstance,
+    pub layout: Layout,
+    pub window: Window,
+    indices: Vec<usize>,
+    poses: Vec<Dt>,
+    // The unshifted representative is always first.
+    pub keys: Vec<Vec<(PItemKey, f32)>>,
+    pub ct: CollisionTracker,
+    evals: usize,
+}
+
+impl Search {
+    fn new(
+        inst: SPInstance,
+        period: f32,
+        symmetric: bool,
+        indices: Vec<usize>,
+    ) -> anyhow::Result<Self> {
+        let radius = inst
+            .items
+            .iter()
+            .flat_map(|(item, _)| item.shape_cd().vertices())
+            .map(|p| p.0.hypot(p.1))
+            .fold(0., f32::max);
+        // Query corners reach one radius beyond the window. A touching
+        // image can extend another diameter, regardless of its orientation.
+        let mut mirror = inst.base_strip;
+        let x0 = 4. * radius + mirror.shape_modify_config.offset.unwrap_or(0.);
+        mirror.width = 2. * x0;
+        let window = Window {
+            x0,
+            period,
+            symmetric,
+            mirror,
+            radius,
+        };
+        let layout = Layout::new(
+            Strip {
+                width: period + 2. * x0,
+                ..mirror
+            }
+            .try_into()?,
+        );
+        let n = indices.len();
+        Ok(Self {
+            inst,
+            layout,
+            window,
+            indices,
+            poses: vec![Dt::empty(); n],
+            keys: vec![vec![]; n],
+            ct: CollisionTracker::empty(n),
+            evals: 0,
+        })
+    }
+
+    fn place(&mut self, i: usize, dt: Dt) {
+        let dt = self.window.wrap(dt);
+        self.poses[i] = dt;
+        let keys = &mut self.keys[i];
+        for (pk, _) in keys.drain(..) {
+            self.ct.pk_idx_map.remove(pk);
+            self.layout.remove_item(pk);
+        }
+        let item = self.inst.item(self.indices[i]);
+        let pk = self.layout.place_item(item, dt);
+        keys.push((pk, 0.));
+        self.ct.pk_idx_map.insert(pk, i);
+        let b = self.layout.placed_items()[pk].shape().bbox();
+        self.window.images(dt, b, None, |copy, factor| {
+            if copy != dt {
+                let key = self.layout.place_item(item, copy);
+                keys.push((key, factor));
+                self.ct.pk_idx_map.insert(key, i);
+            }
+            false
+        });
+    }
+
+    // Fix the direction by row index, even when moving the other member.
+    // Reversing the pair at f32 contact can change a collision into a miss.
+    fn row(&mut self, i: usize, first: usize) {
+        let shapes = self.layout.placed_items();
+        let a = shapes[self.keys[i][0].0].shape();
+        let wall = self.layout.container().outer_cd().bbox();
+        self.ct.container_collisions[i].loss =
+            if a.bbox().y_min <= wall.y_min || a.bbox().y_max >= wall.y_max {
+                quantify_collision_poly_container(a, wall)
+            } else {
+                0.
+            };
+        for j in first..self.ct.size {
+            let (u, v) = (i.min(j), i.max(j));
+            let a = shapes[self.keys[u][0].0].shape();
+            let mut loss = 0.;
+            for &(pk, factor) in &self.keys[v] {
+                let factor = if u == v { factor } else { 1. };
+                let b = shapes[pk].shape();
+                if factor > 0. && overlap(a, b) {
+                    loss += factor * quantify_collision_poly_poly(b, a);
+                }
+            }
+            self.ct.pair_collisions[(u, v)].loss = loss;
+        }
+    }
+
+    fn reset(&mut self, period: f32, poses: &[Dt], keep_weights: bool) {
+        self.window.period = period;
+        if !keep_weights {
+            self.ct = CollisionTracker::empty(self.indices.len());
+        }
+        for (i, &dt) in poses.iter().enumerate() {
+            self.place(i, dt);
+        }
+        for i in 0..poses.len() {
+            self.row(i, i);
+        }
+    }
+
+    fn try_move(&mut self, i: usize, dt: Dt) -> bool {
+        let old = self.poses[i];
+        let before = self.ct.get_weighted_loss(self.keys[i][0].0);
+        self.place(i, dt);
+        self.row(i, 0);
+        if self.ct.get_weighted_loss(self.keys[i][0].0) > before {
+            self.place(i, old);
+            self.row(i, 0);
+            return false;
+        }
+        true
+    }
+
+    fn shrink(&mut self, next: f32, split: f32) {
+        let w = self.window;
+        let delta = w.period - next;
+        let s = split.min(w.period - split);
+        let mut poses = self.poses.clone();
+        for dt in &mut poses {
+            let x = dt.translation().0;
+            let u = x - w.x0;
+            let shift = if !w.symmetric {
+                if u > split { delta } else { 0. }
+            } else if u <= s {
+                0.
+            } else if u < w.period - s {
+                delta * 0.5
+            } else {
+                delta
+            };
+            *dt = at_x(*dt, x - shift);
+        }
+        self.reset(next, &poses, false);
+    }
+
+    fn separate(&mut self, cfg: &SeparatorConfig, rng: &mut Generator, end: Instant) -> f32 {
+        use super::separator::SUBSTANTIAL_IMPROVEMENT;
+        let mut best = self.poses.clone();
+        let mut min = self.ct.get_total_loss();
+        let mut strikes = 0;
+        while min > 0. && strikes < cfg.strike_limit && Instant::now() < end {
+            let initial = min;
+            let mut stale = 0;
+            while stale < cfg.iter_no_imprv_limit && Instant::now() < end {
+                let mut candidates: Vec<_> = (0..self.ct.size)
+                    .filter(|&i| self.ct.get_loss(self.keys[i][0].0) > 0.)
+                    .collect();
+                candidates.shuffle(rng);
+                for i in candidates {
+                    if Instant::now() >= end {
+                        break;
+                    }
+                    let pk = self.keys[i][0].0;
+                    if self.ct.get_loss(pk) == 0. {
+                        continue;
+                    }
+                    let region = Rect {
+                        x_min: self.window.x0,
+                        x_max: self.window.x0 + self.window.period,
+                        ..self.layout.container().outer_cd().bbox()
+                    };
+                    let (sample, count) = search_in(
+                        &self.layout,
+                        self.inst.item(self.indices[i]),
+                        Some(pk),
+                        WrapEvaluator::new(self, i),
+                        cfg.sample_config,
+                        rng,
+                        region,
+                    );
+                    self.evals += count;
+                    if let Some((dt, _)) = sample {
+                        self.try_move(i, dt);
+                    }
+                }
+                let loss = self.ct.get_total_loss();
+                if loss == 0. {
+                    return 0.;
+                }
+                if loss < min {
+                    if loss < min * SUBSTANTIAL_IMPROVEMENT {
+                        stale = 0;
+                    }
+                    min = loss;
+                    best.clone_from(&self.poses);
+                } else {
+                    stale += 1;
+                }
+                self.ct.update_weights();
+            }
+            if initial * SUBSTANTIAL_IMPROVEMENT <= min {
+                strikes += 1;
+            } else {
+                strikes = 0;
+            }
+            self.reset(self.window.period, &best, true);
+        }
+        min
+    }
+
+    fn swap(&mut self, cutoff: f32, rng: &mut Generator) {
+        if self.ct.size < 2 {
+            return;
+        }
+        let shape = |i: usize| self.inst.item(self.indices[i]).shape_cd();
+        let large = (0..self.ct.size).filter(|&i| shape(i).surrogate().convex_hull_area >= cutoff);
+        let Some(a) = large.clone().choose(rng) else {
+            return;
+        };
+        let different = |x: f32, y: f32| !float_cmp::approx_eq!(f32, x, y, epsilon = x * 0.01);
+        let b = large
+            .filter(|&i| {
+                different(shape(a).area(), shape(i).area())
+                    && different(shape(a).diameter(), shape(i).diameter())
+            })
+            .choose(rng)
+            .or_else(|| (0..self.ct.size).filter(|&i| i != a).choose(rng))
+            .unwrap();
+        self.poses.swap(a, b);
+        for i in [a, b] {
+            self.place(
+                i,
+                convert_sample_to_closest_feasible(self.poses[i], self.inst.item(self.indices[i])),
+            );
+            self.row(i, 0);
+        }
+    }
+
+    fn explore(
+        &mut self,
+        cfg: &ExplorationConfig,
+        rng: &mut Generator,
+        end: Instant,
+        floor: f32,
+    ) -> anyhow::Result<(f32, Vec<Dt>)> {
+        let cutoff = super::explore::large_cutoff(&self.inst, cfg);
+        let distribution = Normal::new(0., cfg.solution_pool_distribution_stddev)?;
+        let mut pool: Vec<(f32, Vec<Dt>)> = Vec::new();
+        let mut best = None;
+        let mut improved = Instant::now();
+        let stall = cfg.stall_handoff.map(|f| cfg.time_limit.mul_f32(f));
+        loop {
+            let period = self.window.period;
+            let loss = self.separate(&cfg.separator_config, rng, end);
+            if loss == 0. {
+                best = Some((period, self.poses.clone()));
+                improved = Instant::now();
+                pool.clear();
+                let next = period * (1. - cfg.shrink_step);
+                if next < floor || next >= period || Instant::now() >= end {
+                    break;
+                }
+                self.shrink(next, period * 0.5);
+            } else {
+                if Instant::now() >= end
+                    || (best.is_some() && stall.is_some_and(|limit| improved.elapsed() >= limit))
+                {
+                    break;
+                }
+                let index = pool
+                    .binary_search_by(|entry| entry.0.total_cmp(&loss))
+                    .unwrap_or_else(|i| i);
+                pool.insert(index, (loss, self.poses.clone()));
+                if pool.len() >= cfg.max_conseq_failed_attempts.unwrap_or(usize::MAX) {
+                    break;
+                }
+                let draw = distribution.sample(rng).abs().min(0.999);
+                self.reset(period, &pool[(draw * pool.len() as f32) as usize].1, false);
+                self.swap(cutoff, rng);
+            }
+        }
+        best.ok_or_else(|| anyhow::anyhow!("no feasible periodic layout"))
+    }
+
+    fn solution(&self, poses: &[Dt]) -> anyhow::Result<SPSolution> {
+        // Keep the padding through export so engine's left-edge clamp cannot
+        // move a seam-crossing piece independently. Normalize the block once.
+        let mut prob = SPProblem::new(self.inst.clone())?;
+        prob.change_strip_width(self.window.mirror.width + self.window.period)?;
+        for (&dt, &item_idx) in poses.iter().zip(&self.indices) {
+            prob.place_item(SPPlacement {
+                item_idx,
+                d_transf: dt,
+            });
+            if self.window.symmetric {
+                prob.place_item(SPPlacement {
+                    item_idx,
+                    d_transf: self.window.wrap(image(dt, &self.window.mirror)),
+                });
+            }
+        }
+        Ok(prob.save())
+    }
+}
+
+pub struct ResultBlock {
+    pub solution: SPSolution,
+    pub period: f32,
+    pub evals: usize,
+}
+
+pub fn optimize(
+    inst: SPInstance,
+    cfg: &SparrowConfig,
+    mut rng: Generator,
+    start: Instant,
+) -> anyhow::Result<ResultBlock> {
+    let expl = &cfg.expl_cfg;
+    let cmpr = &cfg.cmpr_cfg;
+    let transition = start
+        .checked_add(expl.time_limit)
+        .ok_or_else(|| anyhow::anyhow!("deadline out of range"))?;
+    let end = transition
+        .checked_add(cmpr.time_limit)
+        .ok_or_else(|| anyhow::anyhow!("deadline out of range"))?;
+    let sym = expl.separator_config.symmetric;
+    let seed = if sym {
+        LBFBuilder::half_instance(inst.clone())?
+    } else {
+        inst.clone()
+    };
+    let initial = LBFBuilder::new(
+        seed,
+        Generator::seed_from_u64(rng.next_u64()),
+        LBF_SAMPLE_CONFIG,
+    )?
+    .construct_until(|| Instant::now() >= end)?
+    .prob;
+    let period = initial.strip_width() * if sym { 2. } else { 1. };
+    let floor = inst.item_area() / inst.base_strip.fixed_height;
+    let items = initial.layout().placed_items();
+    let indices = items.values().map(|p| p.item().idx()).collect();
+    let mut s = Search::new(inst, period, sym, indices)?;
+    let poses: Vec<_> = items
+        .values()
+        .map(|p| {
+            let dt = p.d_transf();
+            at_x(dt, s.window.x0 + dt.translation().0)
+        })
+        .collect();
+    s.reset(period, &poses, false);
+    let (mut period, mut best) = s.explore(expl, &mut rng, transition, floor)?;
+    let now = Instant::now();
+    let budget = if expl.stall_handoff.is_some() {
+        end.saturating_duration_since(now)
+    } else {
+        cmpr.time_limit
+    };
+    let until = (now + budget).min(end);
+    let mut splits = SplitSequence::new(cmpr.split_mode, &mut rng);
+    let mut failed = 0;
+    while Instant::now() < until {
+        let (high, low) = cmpr.shrink_range;
+        let step = match cmpr.shrink_decay {
+            ShrinkDecayStrategy::TimeBased => {
+                high + now.elapsed().as_secs_f32() / budget.as_secs_f32() * (low - high)
+            }
+            ShrinkDecayStrategy::FailureBased(r) => high * r.powi(failed),
+        };
+        let next = period * (1. - step);
+        if step < low || next < floor || next >= period {
+            break;
+        }
+        let split = split_position(cmpr.split_mode, &mut rng, splits.attempt, splits.u0, period);
+        splits.attempt += 1;
+        s.window.period = period;
+        s.poses.clone_from(&best);
+        s.shrink(next, split);
+        if s.separate(&cmpr.separator_config, &mut rng, until) == 0. {
+            period = next;
+            best.clone_from(&s.poses);
+        } else {
+            failed += 1;
+        }
+    }
+    s.window.period = period;
+    Ok(ResultBlock {
+        solution: s.solution(&best)?,
+        period,
+        evals: s.evals,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::DEFAULT_SPARROW_CONFIG;
+    use crate::eval::sample_eval::{SampleEval, SampleEvaluator};
+    use jagua_rs::io::{ext_repr::*, import::Importer};
+    use jagua_rs::probs::spp::io::{
+        ext_repr::{ExtItem as Demand, ExtSPInstance},
+        import_instance,
+    };
+    use rand::RngExt;
+
+    fn fixture(sym: bool) -> Search {
+        let inst = import_instance(
+            &Importer::new(DEFAULT_SPARROW_CONFIG.cde_config, None, None),
+            &ExtSPInstance {
+                name: "wrap".into(),
+                strip_height: 30.,
+                min_item_separation: 1.01,
+                items: vec![Demand {
+                    demand: if sym { 6 } else { 3 },
+                    base: ExtItem {
+                        id: 0,
+                        orientation: ExtOrientation {
+                            rotation: ExtRotation::Continuous {},
+                            reflection_axes: vec![],
+                        },
+                        shape: ExtShape::SimplePolygon(ExtSPolygon(vec![
+                            (0., 0.),
+                            (19., 0.),
+                            (24., 7.),
+                            (0., 10.),
+                        ])),
+                        min_quality: None,
+                    },
+                }],
+            },
+        )
+        .unwrap();
+        let p = 9.;
+        let mut s = Search::new(inst, p, sym, vec![0; 3]).unwrap();
+        let x = s.window.x0;
+        s.reset(
+            p,
+            &[
+                Dt::new(0., (x, 15.)),
+                Dt::new(0.31, (x + 8., 21.)),
+                Dt::new(1.7, (x + 5., 6.)),
+            ],
+            false,
+        );
+        s.ct.update_weights();
+        s
+    }
+
+    // No layout indices, cached images, SIMD, or CDE. Even at P=9, eight
+    // translations each way cover two diameters and both reflected offsets.
+    fn brute(s: &Search, i: usize, dt: Dt) -> f32 {
+        let item = s.inst.item(0).shape_cd().as_ref();
+        let mut a = item.clone();
+        let mut b = item.clone();
+        a.transform_from(item, &dt.compose());
+        let wall = s.layout.container().outer_cd().bbox();
+        let mut value = if a.bbox().y_min <= wall.y_min || a.bbox().y_max >= wall.y_max {
+            quantify_collision_poly_container(&a, wall) * s.ct.container_collisions[i].weight
+        } else {
+            0.
+        };
+        for (j, &pose) in s.poses.iter().enumerate() {
+            let pose = if i == j { dt } else { pose };
+            for turn in [false, true] {
+                if turn && !s.window.symmetric {
+                    continue;
+                }
+                for m in -8..=8 {
+                    if i == j && !turn && m <= 0 {
+                        continue;
+                    }
+                    let (x, y) = pose.translation();
+                    let (x, y, r) = if turn {
+                        (
+                            2. * s.window.x0 - x,
+                            30. - y,
+                            pose.rotation() + std::f32::consts::PI,
+                        )
+                    } else {
+                        (x, y, pose.rotation())
+                    };
+                    let image = Dt::new(r, (x + m as f32 * s.window.period, y));
+                    b.transform_from(item, &image.compose());
+                    if a.edge_iter()
+                        .any(|e| b.edge_iter().any(|f| e.collides_with(&f)))
+                        || a.collides_with(&b.vertex(0))
+                        || b.collides_with(&a.vertex(0))
+                    {
+                        let factor = if i == j && turn { 0.5 } else { 1. };
+                        value += factor
+                            * s.ct.pair_collisions[(i, j)].weight
+                            * quantify_collision_poly_poly(&a, &b);
+                    }
+                }
+            }
+        }
+        value
+    }
+
+    #[test]
+    fn scalar_oracle_at_seams_and_self_overlaps() {
+        let mut rng = Generator::seed_from_u64(31);
+        for sym in [false, true] {
+            let s = fixture(sym);
+            for i in 0..3 {
+                let mut eval = WrapEvaluator::new(&s, i);
+                for k in 0..100 {
+                    let u = match k {
+                        0 => 0.,
+                        1 => 8.9999,
+                        _ => rng.random_range(0.0..9.),
+                    };
+                    let dt = Dt::new(
+                        rng.random_range(-3.0..3.),
+                        (s.window.x0 + u, rng.random_range(-3.0..33.)),
+                    );
+                    let expected = brute(&s, i, dt);
+                    let SampleEval::Collision { loss } = eval.evaluate_sample(dt, None) else {
+                        panic!("uncounted overlap")
+                    };
+                    assert!(
+                        (loss - expected).abs() < 0.001 * expected,
+                        "{dt} {sym} {loss} {expected}"
+                    );
+                    assert_eq!(
+                        eval.evaluate_sample(dt, Some(SampleEval::Collision { loss: loss * 0.5 })),
+                        SampleEval::Invalid
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn incremental_matches_rebuild_and_rejects_increases() {
+        let mut rng = Generator::seed_from_u64(45);
+        for sym in [false, true] {
+            let mut s = fixture(sym);
+            let saved = s.poses.clone();
+            let mut rebuilt = fixture(sym);
+            let mut accepted = 0;
+            for k in 0..60 {
+                let i = k % 3;
+                if k % 13 == 0 {
+                    s.reset(9., &saved, true);
+                }
+                if k % 7 == 0 {
+                    s.shrink(s.window.period * 0.97, 2.);
+                }
+                s.ct.update_weights();
+                let total = s.ct.get_total_weighted_loss();
+                let dt = Dt::new(
+                    rng.random_range(-3.0..3.),
+                    (
+                        s.window.x0 + rng.random_range(-2.0..11.),
+                        rng.random_range(-2.0..32.),
+                    ),
+                );
+                if s.try_move(i, dt) {
+                    accepted += 1;
+                }
+                assert!(s.ct.get_total_weighted_loss() <= total * 1.001);
+                rebuilt.reset(s.window.period, &s.poses, false);
+                for (a, b) in
+                    s.ct.pair_collisions
+                        .data
+                        .iter()
+                        .chain(&s.ct.container_collisions)
+                        .zip(
+                            rebuilt
+                                .ct
+                                .pair_collisions
+                                .data
+                                .iter()
+                                .chain(&rebuilt.ct.container_collisions),
+                        )
+                {
+                    assert!((a.loss - b.loss).abs() <= 0.001 * b.loss);
+                }
+                assert_eq!(s.ct.pk_idx_map.len(), s.layout.placed_items().len());
+            }
+            assert!(accepted > 0 && accepted < 60);
+        }
+    }
+
+    #[test]
+    fn split_uses_pose_and_mirrored_boundaries() {
+        for (sym, split, expected) in [
+            (false, 2., [2., 3., 6.]),
+            (true, 2., [2., 3.5, 6.]),
+            (true, 7., [2., 3.5, 6.]),
+        ] {
+            let mut s = fixture(sym);
+            let x = s.window.x0;
+            s.reset(9., &[2., 4., 7.].map(|u| Dt::new(0., (x + u, 12.))), false);
+            s.shrink(8., split);
+            for (dt, u) in s.poses.iter().zip(expected) {
+                // Adding the window offset can round at a power of two.
+                assert!((dt.translation().0 - (x + u)).abs() <= f32::EPSILON * (x + u));
+            }
+        }
+    }
+}

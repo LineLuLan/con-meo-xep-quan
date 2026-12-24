@@ -1,0 +1,72 @@
+name: bench
+# One task per line, one thread per task: 20 machines x 4 CPUs.
+on:
+  workflow_dispatch:
+    inputs:
+      name:
+        description: Name of this experiment
+        required: true
+      tasks:
+        description: gzip + base64 of the task list (see run.py)
+        required: true
+      shards:
+        description: Number of machines (1 to 20)
+        default: "20"
+run-name: ${{ inputs.name }}
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      list: ${{ steps.list.outputs.list }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: list
+        env:
+          N: ${{ inputs.shards }}
+        run: python3 -c "import json,os;print('list='+json.dumps(list(range(max(1,min(20,int(os.environ['N'])))))))" >> "$GITHUB_OUTPUT"
+      - id: bin
+        uses: actions/cache@v6
+        with:
+          path: hpfn
+          key: hpfn-${{ hashFiles('src/**', 'vendor/**', 'Cargo.toml', 'Cargo.lock') }}
+      - if: steps.bin.outputs.cache-hit != 'true'
+        env:
+          RUSTFLAGS: -C target-cpu=x86-64-v3
+        run: |
+          rustup toolchain install nightly-2026-12-16 --profile minimal
+          cargo +nightly-2026-12-16 build --release --locked --bin hpfn --features simd
+          cp target/release/hpfn hpfn
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bin
+          path: hpfn
+          retention-days: 3
+  run:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.build.outputs.list) }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: bin
+      - env:
+          TASKS: ${{ inputs.tasks }}
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ inputs.shards }}
+        run: |
+          chmod +x hpfn
+          python3 run.py
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: part-${{ matrix.shard }}
+          path: out
+          retention-days: 7

@@ -1,0 +1,53 @@
+"""Run one shard of a task list, one thread per task, one task per CPU.
+
+Task line:  tag | file | counts | jobs | arguments
+  file    000850 -> data/set_000850.json
+  counts  "" keeps the quantities; "2,0,1" sets the quantity of each piece type (0 drops it)
+  jobs    CPUs the task needs (1 for a block search)
+  arguments of hpfn, with {in} and {out}
+Results: out/results.jsonl (one line per task) and out/<tag>.json (layout).
+"""
+import base64, gzip, json, os, shlex, subprocess, threading, time
+from pathlib import Path
+
+lines = [l for l in gzip.decompress(base64.b64decode(os.environ["TASKS"])).decode().splitlines() if l.strip()]
+shard, shards = int(os.environ["SHARD"]), max(1, min(20, int(os.environ["SHARDS"])))
+mine = lines[shard::shards]
+cpus = os.cpu_count()
+out = Path("out"); out.mkdir(exist_ok=True)
+free, cond, lock = cpus, threading.Condition(), threading.Lock()
+
+
+def run(tag, file, counts, jobs, args):
+    global free
+    src = Path("data") / f"set_{file}.json"
+    if counts:
+        d = json.loads(src.read_text()); c = [int(x) for x in counts.split(",")]
+        assert len(c) == len(d["pieces"]), tag
+        d["pieces"] = [dict(p, quantity=k) for p, k in zip(d["pieces"], c) if k]
+        src = out / f"{tag}.in.json"; src.write_text(json.dumps(d))
+    cmd = ["./hpfn"] + [a.replace("{in}", str(src)).replace("{out}", str(out / f"{tag}.json")) for a in shlex.split(args)]
+    t = time.time()
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=3000, env=dict(os.environ, HPFN_DEBUG="1", RAYON_NUM_THREADS=str(jobs)))
+        row = dict(rc=r.returncode, stdout=r.stdout[-3000:], stderr=r.stderr[-6000:])
+    except Exception as e:
+        row = dict(rc=-1, stdout="", stderr=repr(e))
+    row = dict(tag=tag, secs=round(time.time() - t, 1), **row)
+    with lock, open(out / "results.jsonl", "a") as f:
+        f.write(json.dumps(row) + "\n")
+    with cond:
+        free += jobs; cond.notify_all()
+
+
+ts = []
+for l in mine:
+    tag, file, counts, jobs, args = [x.strip() for x in l.split("|", 4)]
+    jobs = min(int(jobs), cpus)
+    with cond:
+        cond.wait_for(lambda: free >= jobs); free -= jobs
+    th = threading.Thread(target=run, args=(tag, file, counts, jobs, args)); th.start(); ts.append(th)
+for th in ts:
+    th.join()
+model = next((l.split(":")[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name")), "?") if os.path.exists("/proc/cpuinfo") else "?"
+print(f"shard {shard}: {len(mine)} tasks, {cpus} CPUs, {model}")

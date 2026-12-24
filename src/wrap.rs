@@ -1,0 +1,209 @@
+//! Measure one repeating block. Only certified f64 checkpoints can reach
+//! the CLI. This stays experimental pending the multi-seed cluster comparison.
+use crate::{
+    Instance, Solution,
+    cell::{State, certify, normalize, shrink},
+    engine::{StripJob, export_poses, import_job, search_config, shift},
+};
+use rand::{SeedableRng, rngs::Xoshiro256PlusPlus};
+use sparrow::{
+    consts::{DEFAULT_COMPRESS_TIME_RATIO, DEFAULT_EXPLORE_TIME_RATIO},
+    optimizer::wrap,
+};
+use std::time::{Duration, Instant};
+
+pub struct Outcome {
+    pub solution: Solution,
+    pub period: f64,
+    pub jam_period: f64,
+    pub box_len: f64,
+    pub density: f64,
+    pub evals: usize,
+}
+
+// Bracket a rounding miss locally. Increasing P does not in general
+// preserve feasibility for interlocking shapes, so certify each candidate
+// and keep the last passing endpoint even if the deadline interrupts us.
+fn widen(
+    inst: &Instance,
+    sol: &Solution,
+    period: f64,
+    sets: usize,
+    stop: &dyn Fn() -> bool,
+) -> Option<f64> {
+    let mut lo = period;
+    let mut step = f64::from((period as f32).next_up()) - period;
+    let mut hi;
+    loop {
+        if stop() || step <= 0. || !step.is_finite() {
+            return None;
+        }
+        hi = period + step;
+        if certify(inst, sol, hi, sets).is_ok() {
+            break;
+        }
+        lo = hi;
+        if step >= inst.gap {
+            return None;
+        }
+        step *= 2.;
+    }
+    while !stop() {
+        let mid = lo.midpoint(hi);
+        if mid == lo || mid == hi {
+            break;
+        }
+        if certify(inst, sol, mid, sets).is_ok() {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    Some(hi)
+}
+
+fn finish(
+    inst: &Instance,
+    mut solution: Solution,
+    mut period: f64,
+    sets: usize,
+    stop: &dyn Fn() -> bool,
+) -> Result<(State, f64), String> {
+    normalize(inst, &mut solution);
+    let original = certify(inst, &solution, period, sets);
+    let jam = shrink(inst, &solution, period, stop);
+    if let Some(mut jam) = jam {
+        normalize(inst, &mut jam.solution);
+        if certify(inst, &jam.solution, jam.period, sets).is_ok() {
+            if original.is_err() && certify(inst, &jam.solution, period, sets).is_err() {
+                period = jam.period;
+            }
+            return Ok((jam, period));
+        }
+    }
+    if let Err(error) = original {
+        period = widen(inst, &solution, period, sets, stop)
+            .ok_or_else(|| format!("no certified wrap layout: {error}"))?;
+    }
+    Ok((State { solution, period }, period))
+}
+
+pub fn search_from(
+    inst: &Instance,
+    sets: u32,
+    secs: f64,
+    seed: u64,
+    symmetric: bool,
+    start: Instant,
+) -> Result<Outcome, String> {
+    if sets == 0 {
+        return Err("--sets must be positive".into());
+    }
+    if !secs.is_finite() || secs <= 0. {
+        return Err("--secs must be finite and positive".into());
+    }
+    if symmetric
+        && let Some(t) = inst
+            .types()
+            .iter()
+            .find(|t| !(u64::from(sets) * u64::from(t.qty)).is_multiple_of(2))
+    {
+        return Err(format!(
+            "{}: --symmetric requires even total demand for every type",
+            t.id
+        ));
+    }
+    let job = StripJob {
+        n_sets: sets,
+        symmetric,
+        seed,
+        workers: 1,
+        explore_secs: secs * f64::from(DEFAULT_EXPLORE_TIME_RATIO),
+        compress_secs: secs * f64::from(DEFAULT_COMPRESS_TIME_RATIO),
+        ..Default::default()
+    };
+    let cfg = search_config(&job)?;
+    let instance = import_job(inst, &job, &cfg)?;
+    let result = wrap::optimize(
+        instance,
+        &cfg,
+        Xoshiro256PlusPlus::seed_from_u64(seed),
+        start,
+    )
+    .map_err(|e| format!("wrap optimization: {e}"))?;
+    let (mut placements, _) = export_poses(inst, &result.solution, shift(&job));
+    let mut counts = vec![0u64; inst.types().len()];
+    for p in &mut placements {
+        let count = &mut counts[p.type_idx];
+        p.set_id = (*count % u64::from(sets)) as u32 + 1;
+        *count += 1;
+    }
+    let until = Instant::now() + Duration::from_secs(2);
+    let (mut jam, period) = finish(
+        inst,
+        Solution { placements },
+        f64::from(result.period),
+        sets as usize,
+        &|| Instant::now() >= until,
+    )?;
+    let box_len = normalize(inst, &mut jam.solution);
+    certify(inst, &jam.solution, jam.period, sets as usize)?;
+    Ok(Outcome {
+        solution: jam.solution,
+        period,
+        jam_period: jam.period,
+        box_len,
+        density: inst.set_area() * f64::from(sets) / (inst.w * jam.period),
+        evals: result.evals,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Placement, io::parse_instance};
+
+    fn circle() -> (Instance, Solution) {
+        let inst =
+            parse_instance(r#"{"L":100,"W":5,"pieces":[{"id":"c","quantity":1,"radius":2}]}"#)
+                .unwrap();
+        let sol = Solution {
+            placements: vec![Placement {
+                type_idx: 0,
+                set_id: 1,
+                theta: 0.,
+                tx: 2.,
+                ty: 2.5,
+            }],
+        };
+        (inst, sol)
+    }
+
+    #[test]
+    fn rounding_miss_widens_to_first_passing_float() {
+        // Diameter 4 + gap 1 is short by the strict checker's 1e-5 margin.
+        let (inst, sol) = circle();
+        let (jam, period) = finish(&inst, sol, 5., 1, &|| false).unwrap();
+        assert_eq!(jam.period, period);
+        assert!((period - 5.00001).abs() < 1e-9);
+        assert!(certify(&inst, &jam.solution, period, 1).is_ok());
+        assert!(certify(&inst, &jam.solution, period.next_down(), 1).is_err());
+    }
+
+    #[test]
+    fn interrupted_projection_keeps_only_certified_input() {
+        let (inst, sol) = circle();
+        let (jam, period) = finish(&inst, sol.clone(), 6., 1, &|| true).unwrap();
+        assert_eq!((jam.period, period), (6., 6.));
+        assert!(finish(&inst, sol, 5., 1, &|| true).is_err());
+    }
+
+    #[test]
+    fn widening_cannot_repair_same_copy_overlap() {
+        let (inst, mut sol) = circle();
+        let mut other = sol.placements[0].clone();
+        other.set_id = 2;
+        sol.placements.push(other);
+        assert!(finish(&inst, sol, 12., 2, &|| false).is_err());
+    }
+}
