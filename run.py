@@ -4,7 +4,7 @@ Task line:  tag | file | counts | jobs | arguments
   file    000850 -> data/set_000850.json
   counts  "" keeps the quantities; "2,0,1" sets the quantity of each piece type (0 drops it)
   jobs    CPUs the task needs (1 for a block search)
-  arguments of hpfn, with {in} and {out}
+  arguments of hpfn, with {in} and {out}; " && " chains a second command, which may use {out2}
 Results: out/results.jsonl (one line per task) and out/<tag>.json (layout).
 """
 import base64, gzip, json, os, shlex, subprocess, threading, time
@@ -13,7 +13,7 @@ from pathlib import Path
 lines = [l for l in gzip.decompress(base64.b64decode(os.environ["TASKS"])).decode().splitlines() if l.strip()]
 shard, shards = int(os.environ["SHARD"]), max(1, min(20, int(os.environ["SHARDS"])))
 mine = lines[shard::shards]
-cpus = os.cpu_count()
+cpus = int(os.environ.get("CPUS", os.cpu_count()))
 out = Path("out"); out.mkdir(exist_ok=True)
 free, cond, lock = cpus, threading.Condition(), threading.Lock()
 
@@ -26,11 +26,16 @@ def run(tag, file, counts, jobs, args):
         assert len(c) == len(d["pieces"]), tag
         d["pieces"] = [dict(p, quantity=k) for p, k in zip(d["pieces"], c) if k]
         src = out / f"{tag}.in.json"; src.write_text(json.dumps(d))
-    cmd = ["./hpfn"] + [a.replace("{in}", str(src)).replace("{out}", str(out / f"{tag}.json")) for a in shlex.split(args)]
     t = time.time()
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=3000, env=dict(os.environ, HPFN_DEBUG="1", RAYON_NUM_THREADS=str(jobs)))
-        row = dict(rc=r.returncode, stdout=r.stdout[-3000:], stderr=r.stderr[-6000:])
+        so = se = ""
+        for part in args.split(" && "):
+            cmd = ["./hpfn"] + [a.replace("{in}", str(src)).replace("{out2}", str(out / f"{tag}.2.json")).replace("{out}", str(out / f"{tag}.json")) for a in shlex.split(part)]
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=3000, env=dict(os.environ, HPFN_DEBUG="1", RAYON_NUM_THREADS=str(jobs)))
+            so += r.stdout; se += r.stderr
+            if r.returncode:
+                break
+        row = dict(rc=r.returncode, stdout=so[-3000:], stderr=se[-6000:])
     except Exception as e:
         row = dict(rc=-1, stdout="", stderr=repr(e))
     row = dict(tag=tag, secs=round(time.time() - t, 1), **row)

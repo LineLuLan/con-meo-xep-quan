@@ -14,6 +14,7 @@ fn run(
     secs: &str,
     symmetric: bool,
     error: Option<&str>,
+    overrides: &[(&str, &str)],
 ) -> (String, String) {
     let base = std::env::temp_dir().join(format!(
         "hpfn-wrap-{}-{:?}",
@@ -25,6 +26,7 @@ fn run(
     fs::write(&src, input).unwrap();
     fs::write(&dst, "untouched").unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_hpfn"));
+    cmd.envs(overrides.iter().copied());
     cmd.arg("wrap")
         .arg(&src)
         .args(["--sets", sets, "--secs", secs, "--seed", "1", "-o"])
@@ -49,6 +51,23 @@ fn run(
         assert!(elapsed <= secs.parse::<f64>().unwrap() + 3., "{elapsed}");
         assert_eq!(line.lines().count(), 1);
         assert!(line.starts_with(&format!("wrap: sets={sets} ")), "{line}");
+        let keys: Vec<_> = line
+            .split_whitespace()
+            .skip(1)
+            .map(|field| field.split_once('=').unwrap().0)
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "sets",
+                "period",
+                "jam_period",
+                "box",
+                "density",
+                "evals",
+                "elapsed"
+            ]
+        );
         let report = validate(&parse_instance(input).unwrap(), &text, Mode::Strict).unwrap();
         assert_eq!(
             (report.n_valid, report.ne),
@@ -66,7 +85,7 @@ fn value(line: &str, key: &str) -> f64 {
 }
 
 fn worked(input: &str, sym: bool, range: std::ops::RangeInclusive<f64>) -> (f64, f64) {
-    let (line, text) = run(input, "1", "1", sym, None);
+    let (line, text) = run(input, "1", "1", sym, None, &[]);
     let jam = value(&line, "jam_period");
     let period = value(&line, "period");
     assert!(range.contains(&jam) && range.contains(&period), "{line}");
@@ -115,6 +134,37 @@ fn triangle_odd_sets_even_demand() {
 }
 
 #[test]
+fn both_search_phases_can_reduce_the_period() {
+    // A 90% shrink would go below the area floor (4000 / 42.03).
+    // Disable each phase in turn that way. Only the other phase can
+    // improve the 140 mm box before f64 compression runs.
+    for (explore, compress) in [("0.9", "0.005,0.001"), ("0.005", "0.9,0.9")] {
+        let (line, _) = run(
+            SLANT,
+            "1",
+            "1",
+            false,
+            None,
+            &[("HPFN_SHRINK_STEP", explore), ("HPFN_CMPR_RANGE", compress)],
+        );
+        assert!((101.4..102.5).contains(&value(&line, "period")), "{line}");
+    }
+}
+
+#[test]
+fn exports_every_set_in_both_modes() {
+    let paired = RECT.replace("[0]", "[0,180]");
+    for sym in [false, true] {
+        let (line, _) = run(&paired, "2", "0.25", sym, None, &[]);
+        // Two 100 mm rectangles and a 1 mm gap at both joins.
+        assert!(
+            (202.0..202.5).contains(&value(&line, "jam_period")),
+            "{line}"
+        );
+    }
+}
+
+#[test]
 fn refusals_leave_output_untouched() {
     for (input, sets, secs, sym, reason) in [
         (RECT, "0", "1", false, "sets"),
@@ -124,6 +174,6 @@ fn refusals_leave_output_untouched() {
         (RECT, "1", "1", true, "even"),
         (RECT, "2", "1", true, "180"),
     ] {
-        run(input, sets, secs, sym, Some(reason));
+        run(input, sets, secs, sym, Some(reason), &[]);
     }
 }
