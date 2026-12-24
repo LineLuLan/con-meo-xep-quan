@@ -72,6 +72,8 @@ fn finish(
 ) -> Result<(State, f64), String> {
     let original_box = normalize(inst, &mut solution);
     let fits = |width: f64, p: f64| slack.is_none_or(|mm| width <= p + f64::from(mm));
+    // Copies after the first one in a full sheet.
+    let copies = ((inst.l - original_box) / period).floor().max(0.);
     let original = certify(inst, &solution, period, sets);
     let jam = shrink(inst, &solution, period, stop);
     if let Some(mut jam) = jam {
@@ -84,9 +86,19 @@ fn finish(
             } else {
                 period
             };
-            // The unwalled projector can shorten the pitch but spread
-            // the ends apart. Retain the certified input in that case.
-            if fits(box_len, p) {
+            // The unwalled projector can shorten the pitch but spread the
+            // ends apart. Only the length of a full row of copies matters.
+            let row = |p: f64, width: f64| copies * p + width;
+            let shorter = row(jam.period, box_len) < row(period, original_box);
+            if std::env::var_os("HPFN_DEBUG").is_some() {
+                eprintln!(
+                    "hpfn-debug: wrap exact period={period}->{} box={original_box}->{box_len} in_slack={} shorter={shorter} certified={}",
+                    jam.period,
+                    fits(box_len, p),
+                    original.is_ok()
+                );
+            }
+            if slack.is_none() || shorter || original.is_err() {
                 return Ok((jam, p));
             }
         }
@@ -279,7 +291,7 @@ mod tests {
     }
 
     #[test]
-    fn slack_keeps_certified_block_when_exact_projection_expands_it() {
+    fn slack_takes_the_exact_step_only_when_the_row_gets_shorter() {
         // A 3-4-5 triangle just clears the strict 1 mm gap. The exact
         // projector needs more clearance, and the y walls force dx up.
         let inst =
@@ -294,16 +306,17 @@ mod tests {
         sol.placements.push(second);
         let period = normalize(&inst, &mut sol);
         certify(&inst, &sol, period, 2).unwrap();
-        let (mut jam, _) = finish(&inst, sol.clone(), period, 2, Some(1.), &|| false).unwrap();
-        assert!(jam.period < period && normalize(&inst, &mut jam.solution) > period);
-        let (mut kept, p) = finish(&inst, sol.clone(), period, 2, Some(0.), &|| false).unwrap();
+        // Fourteen copies: the shorter pitch pays for the wider box.
+        let (mut jam, _) = finish(&inst, sol.clone(), period, 2, Some(0.), &|| false).unwrap();
+        let width = normalize(&inst, &mut jam.solution);
+        assert!(jam.period < period && width > period);
+        certify(&inst, &jam.solution, jam.period, 2).unwrap();
+        // One copy: only the box counts, so the certified input stays.
+        let mut short = inst.clone();
+        short.l = 8.;
+        let (mut kept, p) = finish(&short, sol, period, 2, Some(0.), &|| false).unwrap();
         assert_eq!((kept.period, p), (period, period));
-        assert!(normalize(&inst, &mut kept.solution) <= p);
-        certify(&inst, &kept.solution, p, 2).unwrap();
-        // At P=6.5 the input still certifies but neither block fits.
-        certify(&inst, &sol, 6.5, 2).unwrap();
-        assert!(matches!(finish(&inst, sol, 6.5, 2, Some(0.), &|| false),
-                         Err(e) if e.contains("--slack")));
+        assert!(normalize(&short, &mut kept.solution) <= p);
     }
 
     #[test]
