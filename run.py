@@ -4,7 +4,8 @@ Task line:  tag | file | counts | jobs | arguments
   file    000850 -> data/set_000850.json
   counts  "" keeps the quantities; "2,0,1" sets the quantity of each piece type (0 drops it)
   jobs    CPUs the task needs (1 for a block search)
-  arguments of hpfn, with {in} and {out}; " && " chains a second command, which may use {out2}
+  arguments of hpfn, with {in} and {out}; " && " chains a second command, which may use {out2};
+  HPFN_X=1 in front of a command sets its environment
 Results: out/results.jsonl (one line per task) and out/<tag>.json (layout).
 """
 import base64, gzip, json, os, shlex, subprocess, threading, time
@@ -30,8 +31,9 @@ def run(tag, file, counts, jobs, args):
     try:
         so = se = ""
         for part in args.split(" && "):
-            cmd = ["./hpfn"] + [a.replace("{in}", str(src)).replace("{out2}", str(out / f"{tag}.2.json")).replace("{out}", str(out / f"{tag}.json")) for a in shlex.split(part)]
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=3000, env=dict(os.environ, HPFN_DEBUG="1", RAYON_NUM_THREADS=str(jobs)))
+            cmd = ["./hpfn"] + [a.replace("{in}", str(src)).replace("{out2}", str(out / f"{tag}.2.json")).replace("{out}", str(out / f"{tag}.json")) for a in shlex.split(part) if not a.startswith("HPFN_")]
+            env = dict(a.split("=", 1) for a in shlex.split(part) if a.startswith("HPFN_"))
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=6000, env=dict(os.environ, HPFN_DEBUG="1", RAYON_NUM_THREADS=str(jobs), **env))
             so += r.stdout; se += r.stderr
             if r.returncode:
                 break

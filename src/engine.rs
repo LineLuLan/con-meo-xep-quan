@@ -127,6 +127,8 @@ struct Target<'a> {
     hit: &'a AtomicBool,
     best_width: Option<f32>,
     last_improve: &'a Cell<Instant>,
+    /// Start of the job and last printed width, for the HPFN_DEBUG progress trace.
+    trace: Option<(Instant, f32)>,
 }
 
 impl SolutionListener for Target<'_> {
@@ -140,6 +142,12 @@ impl SolutionListener for Target<'_> {
             return;
         }
         let width = solution.strip_width();
+        if let Some((start, last)) = &mut self.trace
+            && width <= *last * 0.998
+        {
+            eprintln!("trace {:.1} {width:.2}", start.elapsed().as_secs_f64());
+            *last = width;
+        }
         match self.best_width {
             None => self.best_width = Some(width),
             Some(best) if width < best => {
@@ -954,6 +962,7 @@ pub fn solve_strip(inst: &Instance, job: &StripJob) -> Result<StripResult, Strin
         last_improve: &last_improve,
         moves: 0,
         separation_secs: 0.,
+        trace: (std::env::var("HPFN_DEBUG").as_deref() == Ok("1")).then_some((start, f32::MAX)),
     };
     let solution = optimize(
         instance,
