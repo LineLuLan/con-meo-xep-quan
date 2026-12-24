@@ -269,15 +269,21 @@ impl Default for Options {
 /// (2026-12-22, gpu01): +4 at 16 threads, +3 and +3 at 12 threads on two
 /// disjoint file sets; 10 wins, 0 losses, slowest file 108.5 s.
 /// Any other build keeps 70 s: a plain build at 35 s lost 6 sets.
-pub const CONTEST_CELL_BUDGET: f64 =
-    if cfg!(all(feature = "simd", target_feature = "avx2")) { 50. } else { 70. };
+pub const CONTEST_CELL_BUDGET: f64 = if cfg!(all(feature = "simd", target_feature = "avx2")) {
+    50.
+} else {
+    70.
+};
 
 /// Squeeze budget for `Options::contest()`. On 160 sampled train files
 /// (2026-12-18) 30 s after the 35 s tile search gave +39 sets, no file lower,
 /// and every win came within 17 s. The 70 s preset ends near 93 s, so it gets
 /// 12 s to stay inside the 110 s deadline.
-pub const CONTEST_SQUEEZE_SECS: f64 =
-    if cfg!(all(feature = "simd", target_feature = "avx2")) { 30. } else { 12. };
+pub const CONTEST_SQUEEZE_SECS: f64 = if cfg!(all(feature = "simd", target_feature = "avx2")) {
+    30.
+} else {
+    12.
+};
 
 pub const QUICK_DEADLINE: f64 = 45.;
 const QUICK_CELL_BUDGET: f64 = 15.;
@@ -1372,6 +1378,14 @@ fn weave_target(l: f64, period: f64, n: usize, limit: usize, max: f64) -> Option
     (target as f64 * pitch <= l * (1. + max)).then_some(target)
 }
 
+// A sheet lane always runs to its cutoff. Bank n + 1 with half of the time
+// before a jump, because a missed jump leaves nothing behind.
+fn weave_targets(n: usize, target: usize) -> Vec<usize> {
+    let mut targets = vec![n + 1, target];
+    targets.dedup();
+    targets
+}
+
 fn weave_patterns(
     threads: usize,
     end: Instant,
@@ -1446,13 +1460,18 @@ impl WeaveResult {
             }
             return result;
         };
-        let sheet_budget = end.saturating_duration_since(Instant::now());
-        for (attempt, t) in [target, n + 1].into_iter().enumerate() {
+        let targets = weave_targets(n, target);
+
+        for (attempt, &t) in targets.iter().enumerate() {
             let now = Instant::now();
-            let left = end.saturating_duration_since(now);
-            if left.is_zero() || (attempt == 1 && (target == t || left < sheet_budget / 3)) {
+            let mut left = end.saturating_duration_since(now);
+            if left.is_zero() {
                 break;
             }
+            if attempt + 1 < targets.len() {
+                left /= 2;
+            }
+            let mut fits = false;
             let options = weave::Options {
                 period,
                 sets: 2,
@@ -1470,9 +1489,15 @@ impl WeaveResult {
                 squeeze_max: opts.squeeze_max,
                 squeeze_secs: 0.,
             };
-            let (_, sheets) =
-                weave::sheets_from(inst, &pattern.solution, &options, now, end, Some(deadline))
-                    .unwrap_or_default();
+            let (_, sheets) = weave::sheets_from(
+                inst,
+                &pattern.solution,
+                &options,
+                now,
+                now + left,
+                Some(deadline),
+            )
+            .unwrap_or_default();
             let [length, left, right] = sheets
                 .first()
                 .map_or([f64::NAN; 3], |s| [s.length, s.left, s.right]);
@@ -1481,10 +1506,11 @@ impl WeaveResult {
                     return result;
                 }
                 if sheet.length <= inst.l {
-                    if result.winner.is_none()
+                    if !fits
                         && let Ok(hit) = checked(inst, sheet.solution)
                         && hit.0 == t
                     {
+                        fits = true;
                         result.winner = Some(hit);
                     }
                 } else if sheet.length <= inst.l * (1. + opts.squeeze_max) {
@@ -1495,7 +1521,6 @@ impl WeaveResult {
                     }
                 }
             }
-            let fits = result.winner.is_some();
             if debug {
                 let extra = result.extras.get(&t).map_or(0, Vec::len);
                 eprintln!(
@@ -1503,7 +1528,7 @@ impl WeaveResult {
                     now.elapsed().as_secs_f64()
                 );
             }
-            if fits {
+            if !fits {
                 break;
             }
         }
@@ -3180,7 +3205,14 @@ mod tests {
                 false,
             ),
             (110., cells, 2, 10., squeeze, false),
-            (125., cells * 125. / 110., 2, 10., squeeze * 125. / 110., true),
+            (
+                125.,
+                cells * 125. / 110.,
+                2,
+                10.,
+                squeeze * 125. / 110.,
+                true,
+            ),
             (220., 150., 2, 10., 40., true),
             (290., 220., 2, 10., 40., true),
             (300., 230., 2, 10., 40., true),
@@ -5217,6 +5249,8 @@ mod tests {
 
     #[test]
     fn weave_target_and_pattern_too_long() {
+        assert_eq!(weave_targets(31, 32), [32]);
+        assert_eq!(weave_targets(33, 35), [34, 35]);
         // P=200 gives 100 per set. Subtract 60 before flooring, then
         // the incumbent and the plan cap take precedence in turn.
         assert_eq!(weave_target(1050., 200., 6, 12, 0.02), Some(9));

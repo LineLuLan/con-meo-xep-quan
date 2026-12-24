@@ -448,11 +448,7 @@ struct Projector<'a> {
 }
 
 impl<'a> Projector<'a> {
-    fn new(
-        inst: &Instance,
-        opts: &'a SqueezeOptions,
-        stop: &'a dyn Fn() -> bool,
-    ) -> Self {
+    fn new(inst: &Instance, opts: &'a SqueezeOptions, stop: &'a dyn Fn() -> bool) -> Self {
         Self {
             opts,
             stop,

@@ -553,7 +553,12 @@ pub(crate) fn normalize(inst: &Instance, sol: &mut Solution) -> f64 {
 // Use distinct dense IDs even for sparse or very large input set IDs.
 // Three copies exercise the actual JSON/fit/strict-checker path. Also
 // check farther images, which the finite validation strip cannot see.
-pub(crate) fn certify(inst: &Instance, sol: &Solution, period: f64, sets: usize) -> Result<(), String> {
+pub(crate) fn certify(
+    inst: &Instance,
+    sol: &Solution,
+    period: f64,
+    sets: usize,
+) -> Result<(), String> {
     if !period.is_finite() || period <= 0. {
         return Err("invalid period".into());
     }

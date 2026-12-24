@@ -4,8 +4,7 @@ use hpfn::{
     engine::{Angles, StripJob, parse_angles, solve_strip},
     geom::Point,
     io::{emit, read_instance},
-    lattice,
-    shelf,
+    lattice, shelf,
     solve::{LiveLanes, Options, format_trace, solve_from},
     squeeze::{SqueezeOptions, read_layout, squeeze},
     validate::{Mode, Report, repair, validate},
@@ -322,7 +321,14 @@ fn run_bytype(args: BytypeArgs, start: Instant) -> Result<bool, String> {
         } else {
             None
         };
-        Ok((warm_len, final_len, fits, warm.lattice_secs, warm.plan, output))
+        Ok((
+            warm_len,
+            final_len,
+            fits,
+            warm.lattice_secs,
+            warm.plan,
+            output,
+        ))
     };
     thread::spawn(move || {
         let _ = tx.send(work());
@@ -820,7 +826,12 @@ fn run(action: Action, start: Instant) -> Result<bool, String> {
             write(&output, &emit(&inst, &r.solution))?;
             println!(
                 "wrap: sets={sets} period={} jam_period={} box={:.6} density={:.6} evals={} elapsed={:.3}",
-                r.period, r.jam_period, r.box_len, r.density, r.evals, start.elapsed().as_secs_f64()
+                r.period,
+                r.jam_period,
+                r.box_len,
+                r.density,
+                r.evals,
+                start.elapsed().as_secs_f64()
             );
         }
         Action::Strip {

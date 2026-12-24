@@ -411,7 +411,10 @@ fn external(inst: &Instance, job: &StripJob) -> Result<ExtSPInstance, String> {
                     })
                 });
                 if angles.is_empty() {
-                    return Err(format!("{}: symmetric strip requires angles 180 degrees apart", piece.id));
+                    return Err(format!(
+                        "{}: symmetric strip requires angles 180 degrees apart",
+                        piece.id
+                    ));
                 }
             }
         }
