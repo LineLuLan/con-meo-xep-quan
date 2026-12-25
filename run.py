@@ -22,6 +22,11 @@ free, cond, lock = cpus, threading.Condition(), threading.Lock()
 def run(tag, file, counts, jobs, args):
     global free
     src = Path("data") / f"set_{file}.json"
+    if not src.exists():  # not one of the samples: take it from the public contest data
+        import urllib.request
+        tmp = out.parent / f"{tag}.tmp"
+        tmp.write_bytes(urllib.request.urlopen(f"https://raw.githubusercontent.com/miqua2308/ITHackathon/main/train/set_{file}.json", timeout=60).read())
+        json.loads(tmp.read_text()); src.parent.mkdir(exist_ok=True); tmp.replace(src)
     if counts:
         d = json.loads(src.read_text()); c = [int(x) for x in counts.split(",")]
         assert len(c) == len(d["pieces"]), tag

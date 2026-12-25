@@ -51,3 +51,9 @@ bypass these overrides.
   in `optimizer::wrap` with HPFN's research command `weave`. It samples
   free pieces up to one diameter past the cut. Frozen images move together
   with the cut and contribute only to collisions with free pieces.
+- HPFN: opt-in exploration shakes; default keeps upstream behaviour.
+  `HPFN_SHAKE` selects `swap` (default), `turn`, `jump`, `flip` or a uniform
+  `mix` in walled and periodic exploration. A turn rotates one large piece
+  about its box centre. A jump relocates it and carries enclosed pieces
+  back to its old pose. A flip turns a neighbourhood about the seed's box
+  centre. Each orbit moves once. Targeted race jobs ignore this override.

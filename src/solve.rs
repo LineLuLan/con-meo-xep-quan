@@ -138,7 +138,8 @@ pub struct Options {
     /// Maximum seeds per k, using only spare tile lanes.
     #[arg(long, value_name = "S", default_value_t = Options::default().cell_seeds)]
     pub cell_seeds: usize,
-    /// Extra symmetric searches for even tiles in the first pass (auto fills spare lanes, 0 to 16, free rotation only).
+    /// Extra symmetric searches for even tiles in the first pass (auto fills spare lanes, 0 to 16).
+    /// Each non-circular piece needs two available angles 180 degrees apart.
     #[arg(long, value_name = "auto|N", default_value_t = Options::default().symmetric_cells,
           value_parser = parse_symmetric_cells)]
     pub symmetric_cells: SymmetricCells,
@@ -421,7 +422,7 @@ impl Options {
         if count == 0 {
             return jobs;
         }
-        if inst.has_limits() || self.cell_angles != Angles::Continuous {
+        if !crate::engine::allows_half_turns(inst, &self.cell_angles, self.range_step_deg) {
             if std::env::var_os("HPFN_DEBUG").is_some() {
                 eprintln!("hpfn-debug: --symmetric-cells disabled by rotation limits");
             }
@@ -6704,7 +6705,7 @@ mod tests {
     }
 
     #[test]
-    fn symmetric_cells_limits_restore_normal_schedule() {
+    fn symmetric_cells_unpaired_limits_restore_normal_schedule() {
         use SymmetricCells::{Auto, Fixed};
         for (piece, cell, mode) in [
             (false, false, Fixed(0)),
@@ -6717,7 +6718,7 @@ mod tests {
         ] {
             let mut inst = rectangles();
             if piece {
-                inst.set_rotation(0, crate::types::Rot::List(vec![0., 180.]));
+                inst.set_rotation(0, crate::types::Rot::List(vec![0.]));
             }
             let mut opts = Options {
                 threads: 6,
@@ -6727,7 +6728,7 @@ mod tests {
                 ..Options::timed(SLOW_DEADLINE).unwrap()
             };
             if cell {
-                opts.cell_angles = Angles::Discrete(vec![0., 180.]);
+                opts.cell_angles = Angles::Discrete(vec![0., 90.]);
             }
             let jobs = opts.cell_jobs(&inst, 1);
             let schedule: Vec<_> = jobs.iter().map(|j| (j.k, j.seed)).collect();

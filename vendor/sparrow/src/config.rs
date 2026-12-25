@@ -24,6 +24,8 @@ pub struct SparrowConfig {
 
 #[derive(Debug, Clone, Copy)]
 pub struct ExplorationConfig {
+    // HPFN: opt-in exploration shakes; default keeps upstream behaviour.
+    pub shake: Shake,
     // HPFN: opt-in stall hand-off; default keeps upstream behaviour.
     pub stall_handoff: Option<f32>,
     pub shrink_step: f32,
@@ -32,6 +34,16 @@ pub struct ExplorationConfig {
     pub solution_pool_distribution_stddev: f32,
     pub separator_config: SeparatorConfig,
     pub large_item_ch_area_cutoff_percentile: f32
+}
+
+// HPFN: opt-in exploration shakes; default keeps upstream behaviour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shake {
+    Swap,
+    Turn,
+    Jump,
+    Flip,
+    Mix,
 }
 
 // HPFN: opt-in golden splits; default keeps upstream behaviour.
@@ -61,6 +73,8 @@ pub enum ShrinkDecayStrategy {
 pub const DEFAULT_SPARROW_CONFIG: SparrowConfig = SparrowConfig {
     rng_seed: None,
     expl_cfg: ExplorationConfig {
+        // HPFN: opt-in exploration shakes; default keeps upstream behaviour.
+        shake: Shake::Swap,
         stall_handoff: None,
         shrink_step: 0.001,
         time_limit: Duration::from_secs(9 * 60),

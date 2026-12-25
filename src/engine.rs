@@ -25,7 +25,7 @@ use jagua_rs::{
 };
 use rand::{SeedableRng, rngs::Xoshiro256PlusPlus};
 use sparrow::{
-    config::{DEFAULT_SPARROW_CONFIG, SparrowConfig, SplitMode},
+    config::{DEFAULT_SPARROW_CONFIG, Shake, SparrowConfig, SplitMode},
     optimizer::{optimize, separator::Separator},
     util::{
         listener::{DummySolListener, ReportType, SolutionListener},
@@ -326,27 +326,31 @@ fn range_samples(min: f64, max: f64, step: f64) -> impl Iterator<Item = f64> {
 }
 
 impl StripJob {
-    // Report impossible sample counts before a lane can swallow the error.
-    // Ranges span less than a turn, so ordinary steps need no scan.
     pub(crate) fn check_sampling(&self, inst: &Instance) -> Result<(), String> {
-        const MAX_SAMPLES: usize = 3600;
-        check_range_step(self.range_step_deg)?;
-        if range_sample_count(0., 360., self.range_step_deg) > MAX_SAMPLES {
-            for t in inst.types() {
-                if let Rot::Range { min, max } = t.rot
-                    && t.radius.is_none()
-                    && range_sample_count(min, max, self.range_step_deg) > MAX_SAMPLES
-                    && !matches!(&self.angles, Angles::Discrete(a) if a.iter().any(|&x| intersect_angle(t, x).is_some()))
-                {
-                    return Err(format!(
-                        "{}: rotation needs more than {MAX_SAMPLES} samples",
-                        t.id
-                    ));
-                }
+        check_sampling(inst, &self.angles, self.range_step_deg)
+    }
+}
+
+// Report impossible sample counts before a lane can swallow the error.
+// Ranges span less than a turn, so ordinary steps need no scan.
+fn check_sampling(inst: &Instance, angles: &Angles, step: f64) -> Result<(), String> {
+    const MAX_SAMPLES: usize = 3600;
+    check_range_step(step)?;
+    if range_sample_count(0., 360., step) > MAX_SAMPLES {
+        for t in inst.types() {
+            if let Rot::Range { min, max } = t.rot
+                && t.radius.is_none()
+                && range_sample_count(min, max, step) > MAX_SAMPLES
+                && !matches!(angles, Angles::Discrete(a) if a.iter().any(|&x| intersect_angle(t, x).is_some()))
+            {
+                return Err(format!(
+                    "{}: rotation needs more than {MAX_SAMPLES} samples",
+                    t.id
+                ));
             }
         }
-        Ok(())
     }
+    Ok(())
 }
 
 // Intersect in degrees before quantizing. A job may narrow the legal set,
@@ -378,6 +382,28 @@ fn rotation(t: &PieceType, hint: &Angles, step: f64) -> ExtRotation {
     ExtRotation::Discrete { angles }
 }
 
+fn has_half_turn(angles: &[f32], a: f32) -> bool {
+    angles
+        .iter()
+        .any(|&b| ((f64::from(b) - f64::from(a)).rem_euclid(360.) - 180.).abs() <= 1e-4)
+}
+
+pub(crate) fn allows_half_turns(inst: &Instance, angles: &Angles, range_step_deg: f64) -> bool {
+    // Check the cap before rotation allocates samples. Dispatch reports the error.
+    if check_sampling(inst, angles, range_step_deg).is_err() {
+        return false;
+    }
+    if !inst.has_limits() && *angles == Angles::Continuous {
+        return true;
+    }
+    inst.types().iter().filter(|t| t.radius.is_none()).all(|t| {
+        let ExtRotation::Discrete { angles } = rotation(t, angles, range_step_deg) else {
+            return true;
+        };
+        angles.iter().any(|&a| has_half_turn(&angles, a))
+    })
+}
+
 fn external(inst: &Instance, job: &StripJob) -> Result<ExtSPInstance, String> {
     job.check_sampling(inst)?;
     let mut items: Vec<_> = inst
@@ -405,11 +431,7 @@ fn external(inst: &Instance, job: &StripJob) -> Result<ExtSPInstance, String> {
                 // A legal subset can still contain isolated angles. Sample only
                 // those with a half-turn in the effective set, modulo a turn.
                 let allowed = angles.clone();
-                angles.retain(|a| {
-                    allowed.iter().any(|b| {
-                        ((f64::from(*b) - f64::from(*a)).rem_euclid(360.) - 180.).abs() <= 1e-4
-                    })
-                });
+                angles.retain(|&a| has_half_turn(&allowed, a));
                 if angles.is_empty() {
                     return Err(format!(
                         "{}: symmetric strip requires angles 180 degrees apart",
@@ -607,6 +629,7 @@ pub(crate) struct Overrides {
     shrink_step: Option<f32>,
     cmpr_range: Option<(f32, f32)>,
     cmpr_split: Option<SplitMode>,
+    shake: Option<Shake>,
     expl_handoff: Option<f32>,
     // Outer None keeps Sparrow's default, inner None disables the modification.
     simpl_tol: Option<Option<f32>>,
@@ -738,6 +761,16 @@ impl Overrides {
                 _ => Err("HPFN_CMPR_SPLIT must be random or golden"),
             })
             .transpose()?;
+        let shake = get("HPFN_SHAKE")?
+            .map(|s| match s.as_str() {
+                "swap" => Ok(Shake::Swap),
+                "turn" => Ok(Shake::Turn),
+                "jump" => Ok(Shake::Jump),
+                "flip" => Ok(Shake::Flip),
+                "mix" => Ok(Shake::Mix),
+                _ => Err("HPFN_SHAKE must be swap, turn, jump, flip or mix"),
+            })
+            .transpose()?;
         let expl_handoff = get("HPFN_EXPL_HANDOFF")?
             .map(|s| {
                 s.parse::<f32>()
@@ -765,6 +798,7 @@ impl Overrides {
             shrink_step,
             cmpr_range,
             cmpr_split,
+            shake,
             expl_handoff,
             samples,
             strikes,
@@ -797,6 +831,9 @@ impl Overrides {
         }
         if let Some(mode) = self.cmpr_split {
             cfg.cmpr_cfg.split_mode = mode;
+        }
+        if let Some(shake) = self.shake {
+            cfg.expl_cfg.shake = shake;
         }
         if let Some(fraction) = self.expl_handoff {
             cfg.expl_cfg.stall_handoff = Some(fraction);
@@ -1018,6 +1055,94 @@ mod tests {
         io::{emit, read_instance},
         validate::{Mode, validate},
     };
+
+    fn half_turn_cases() -> impl Iterator<Item = (Instance, StripJob, bool)> {
+        use Angles::{Continuous, Discrete};
+        use Rot::{Free, List, Range};
+
+        let both = |limit: Rot| {
+            let mut inst = crate::io::parse_instance(
+                r#"{"L":100,"W":40,"pieces":[
+                    {"id":"a","quantity":1,"vertices":[[0,0],[12,0],[12,8],[0,8]]},
+                    {"id":"b","quantity":1,"vertices":[[0,0],[6,0],[6,8],[0,8]]}
+                ]}"#,
+            )
+            .unwrap();
+            inst.set_rotation(0, limit.clone());
+            inst.set_rotation(1, limit);
+            inst
+        };
+        let mut mixed = both(Free);
+        mixed.set_rotation(1, List(vec![0.]));
+        let circle = crate::io::parse_instance(
+            r#"{"L":100,"W":40,"pieces":[
+                {"id":"c","quantity":1,"radius":4,"angles":[0]},
+                {"id":"b","quantity":1,"vertices":[[0,0],[6,0],[6,8],[0,8]]}
+            ]}"#,
+        )
+        .unwrap();
+        let halves = Discrete(vec![0., 180.]);
+        let range = Range { min: 0., max: 180. };
+        [
+            (both(Free), Continuous, 1., true),
+            (both(List(vec![0., 180.])), Continuous, 1., true),
+            (both(List(vec![0., 90., 180., 270.])), Continuous, 1., true),
+            (both(List(vec![0.])), Continuous, 1., false),
+            (both(List(vec![180.])), Continuous, 1., false),
+            (both(List(vec![0., 90.])), Continuous, 1., false),
+            (mixed.clone(), Continuous, 1., false),
+            (both(Range { min: -3., max: 3. }), Continuous, 1., false),
+            (both(Range { min: 0., max: 360. }), Continuous, 1., true),
+            (both(range.clone()), Continuous, 1., true),
+            (both(Free), halves.clone(), 1., true),
+            (circle, Continuous, 1., true),
+            (mixed, halves.clone(), 1., false),
+            (both(List(vec![0., 180.])), Discrete(vec![0.]), 1., false),
+            (both(List(vec![-90., 45., 450.])), Continuous, 1., true),
+            (both(List(vec![0., 180.00009])), Continuous, 1., true),
+            (both(List(vec![0., 180.00012])), Continuous, 1., false),
+            (both(range.clone()), Continuous, 0., false),
+            (both(range.clone()), Continuous, 0.01, false),
+            (both(range), halves, 0.01, true),
+        ]
+        .into_iter()
+        .map(|(inst, angles, range_step_deg, expected)| {
+            let job = StripJob {
+                symmetric: true,
+                n_sets: 2,
+                angles,
+                range_step_deg,
+                explore_secs: 0.,
+                compress_secs: 0.,
+                workers: 1,
+                ..Default::default()
+            };
+            (inst, job, expected)
+        })
+    }
+
+    #[test]
+    fn half_turns_use_effective_angles() {
+        for (inst, job, expected) in half_turn_cases() {
+            assert_eq!(
+                allows_half_turns(&inst, &job.angles, job.range_step_deg),
+                expected,
+                "{inst:?} {job:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn half_turns_agree_with_symmetric_strip() {
+        for (inst, job, _) in half_turn_cases() {
+            let result = solve_strip(&inst, &job);
+            assert_eq!(
+                result.is_ok(),
+                allows_half_turns(&inst, &job.angles, job.range_step_deg),
+                "{inst:?} {job:?} {result:?}"
+            );
+        }
+    }
 
     #[test]
     fn sparrow_receives_legal_angles_after_rounding() {
@@ -1305,6 +1430,47 @@ mod tests {
             config(&race, Some("0.02,0.03"), Some("3")),
             (Some((0.02, 0.03)), 3, 3)
         );
+    }
+
+    #[test]
+    fn shake_modes() {
+        for (value, mode) in [
+            (None, Shake::Swap),
+            (Some("swap"), Shake::Swap),
+            (Some("turn"), Shake::Turn),
+            (Some("jump"), Shake::Jump),
+            (Some("flip"), Shake::Flip),
+            (Some("mix"), Shake::Mix),
+        ] {
+            let mut cfg = DEFAULT_SPARROW_CONFIG;
+            apply_job_overrides(&mut cfg, &StripJob::default(), |name| {
+                Ok(value.filter(|_| name == "HPFN_SHAKE").map(String::from))
+            })
+            .unwrap();
+            assert_eq!(cfg.expl_cfg.shake, mode);
+        }
+    }
+
+    #[test]
+    fn shake_rejects_invalid_value() {
+        let err =
+            Overrides::parse(|name| Ok((name == "HPFN_SHAKE").then(|| "TURN".into()))).unwrap_err();
+        assert!(err.contains("HPFN_SHAKE"));
+    }
+
+    #[test]
+    fn race_ignores_shake() {
+        let mut cfg = DEFAULT_SPARROW_CONFIG;
+        let job = StripJob {
+            target_length: Some(20.),
+            ..Default::default()
+        };
+        apply_job_overrides(&mut cfg, &job, |name| {
+            assert_ne!(name, "HPFN_SHAKE");
+            Ok(None)
+        })
+        .unwrap();
+        assert_eq!(cfg.expl_cfg.shake, Shake::Swap);
     }
 
     #[test]

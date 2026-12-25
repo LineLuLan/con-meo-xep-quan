@@ -49,6 +49,7 @@ pub fn exploration_phase_from(
     info!("[EXPL] starting optimization with initial width: {:.3} ({:.3}%)",current_width,sep.prob.density() * 100.0);
 
     let mut infeas_sol_pool: Vec<(SPSolution, f32)> = vec![];
+    let mut shakes = 0;
 
     while !term.kill() {
         // Attempt to separate the current layout
@@ -118,10 +119,15 @@ pub fn exploration_phase_from(
             // Rollback to this solution and disrupt it.
             sep.rollback(selected_sol, None);
             disrupt_solution(sep, config);
+            shakes += 1;
         }
     }
 
     let elapsed_seconds = start.elapsed().as_secs_f64();
+    // HPFN: diagnostic only.
+    if std::env::var_os("HPFN_DEBUG").is_some() {
+        eprintln!("hpfn-debug: explore shakes={shakes} feasible={} secs={elapsed_seconds:.1}", feasible_sols.len());
+    }
     let total_evals = sep.total_evals - initial_eval_count;
     info!("[EXPL] finished, best feasible solution: width: {:.3} ({:.3}%), evals/s: {}, elapsed: {:.3}s",best_width,feasible_sols.last().unwrap().density() * 100.0, FMT().fmt2(total_evals as f64 / elapsed_seconds), elapsed_seconds);
 
@@ -187,6 +193,34 @@ fn disrupt_solution(sep: &mut Separator, config: &ExplorationConfig) {
 
     //Choose a first item with a large enough convex hull
     let (pk1, pi1) = large_items.clone().choose(&mut sep.rng).expect("[DSRP] failed to choose first item");
+
+    // HPFN: opt-in exploration shakes; default keeps upstream behaviour.
+    let strip = sep.prob.strip();
+    if let Some(action) = super::shake::draw(config.shake, strip.fixed_height, &mut sep.rng) {
+        let layout = sep.prob.layout();
+        let items = layout.placed_items();
+        let region = layout.container().outer_cd().bbox();
+        let moves = if sep.config.symmetric {
+            let orbits = super::separator::pairs(items, strip).into_iter().map(|(a, b)| {
+                [(a, Some(b)), (b, Some(a))].into_iter()
+            });
+            super::shake::plan(layout, pk1, action, region, orbits)
+        } else {
+            let singles = items.keys().map(|pk| std::iter::once((pk, None)));
+            super::shake::plan(layout, pk1, action, region, singles)
+        };
+        if !moves.is_empty() {
+            for (pk, mate, dt) in moves {
+                if let Some(other) = mate {
+                    move_pair(&mut sep.prob, &mut sep.ct, pk, other, dt);
+                } else {
+                    sep.move_item(pk, dt);
+                }
+            }
+            return;
+        }
+        // No allowed rotation changed. Keep the same seed for the swap.
+    }
 
     //Choose a second item with a large enough convex hull and different enough from the first.
     //If no such item is found, choose a random one.
@@ -309,6 +343,93 @@ fn practically_contained_items(layout: &Layout, pk_c: PItemKey) -> Vec<PItemKey>
 #[cfg(test)]
 mod tests {
     use super::*;
+    // HPFN: opt-in exploration shakes; default keeps upstream behaviour.
+    use super::super::{separator::{image, symmetry_error}, shake::tests::*};
+    use crate::{config::{DEFAULT_SPARROW_CONFIG, Shake}, quantify::tracker::CollisionTracker};
+    use jagua_rs::probs::spp::entities::{SPPlacement, SPProblem};
+    use rand::{Rng, SeedableRng, rngs::Xoshiro256PlusPlus};
+
+    fn walled(sym: bool, angles: Option<&[f32]>, n: usize) -> Separator {
+        let (inst, poses) = fixture(sym, angles);
+        let mut prob = SPProblem::new(inst).unwrap();
+        prob.change_strip_width(WIDTH).unwrap();
+        for (item_idx, d_transf) in TYPES.into_iter().zip(poses).take(n) {
+            prob.place_item(SPPlacement { item_idx, d_transf });
+            if sym {
+                prob.place_item(SPPlacement { item_idx, d_transf: image(d_transf, prob.strip()) });
+            }
+        }
+        let mut cfg = DEFAULT_SPARROW_CONFIG.expl_cfg.separator_config;
+        cfg.n_workers = 1;
+        cfg.symmetric = sym;
+        Separator::new(prob, Xoshiro256PlusPlus::seed_from_u64(71), cfg)
+    }
+
+    #[test]
+    fn walled_swap_draw_sequence() {
+        // Seed 71, pre-change swapped slots and next RNG word at each iteration.
+        for mode in [DEFAULT_SPARROW_CONFIG.expl_cfg.shake, Shake::Swap] {
+            let mut sep = walled(false, None, 6);
+            let mut expected = fixture(false, None).1;
+            let cfg = ExplorationConfig { shake: mode, ..DEFAULT_SPARROW_CONFIG.expl_cfg };
+            for (a, b, next) in [
+                (3, 5, 10806719323084909428), (2, 3, 18364570816918604190),
+                (0, 2, 453278409752936176), (0, 5, 1387518030769906932),
+                (3, 5, 14724117148897472422), (0, 5, 10611216019894896870),
+                (3, 5, 5992624375688127516), (0, 2, 16079629467803397944),
+            ] {
+                disrupt_solution(&mut sep, &cfg);
+                expected.swap(a, b);
+                assert_eq!(sep.rng.clone().next_u64(), next);
+                assert!(sep.prob.layout().placed_items().values().map(|p| p.d_transf()).eq(expected.iter().copied()));
+            }
+        }
+    }
+
+    #[test]
+    fn walled_turn_and_flip_examples() {
+        for shake in [Shake::Turn, Shake::Flip] {
+            let mut sep = walled(false, Some(&[0., 180.]), 2);
+            let mut cfg = DEFAULT_SPARROW_CONFIG.expl_cfg;
+            cfg.shake = shake;
+            cfg.large_item_ch_area_cutoff_percentile = 0.;
+            disrupt_solution(&mut sep, &cfg);
+            let p = sep.prob.layout().placed_items().values().collect_vec();
+            check_example(p[0], p[1], 0., shake == Shake::Flip);
+        }
+    }
+
+    #[test]
+    fn walled_fixed_rotation_falls_back_to_swap() {
+        for shake in [Shake::Turn, Shake::Flip] {
+            let mut sep = walled(false, Some(&[0.]), 2);
+            let before = sep.prob.layout().placed_items().values().map(|p| p.d_transf()).collect_vec();
+            disrupt_solution(&mut sep, &ExplorationConfig { shake, ..DEFAULT_SPARROW_CONFIG.expl_cfg });
+            assert!(sep.prob.layout().placed_items().values().map(|p| p.d_transf()).eq(before.into_iter().rev()));
+        }
+    }
+
+    #[test]
+    fn walled_shakes_preserve_orbits_and_tracker() {
+        for sym in [false, true] {
+            let mut sep = walled(sym, None, 6);
+            for shake in MODES.into_iter().cycle().take(400) {
+                disrupt_solution(&mut sep, &ExplorationConfig { shake, ..DEFAULT_SPARROW_CONFIG.expl_cfg });
+                let layout = sep.prob.layout();
+                let rebuilt = CollisionTracker::new(layout);
+                check_loss(sep.ct.get_total_loss(), rebuilt.get_total_loss());
+                let mut counts = [0; 3];
+                for (pk, p) in layout.placed_items() {
+                    counts[p.item().idx()] += 1;
+                    check_loss(sep.ct.get_loss(pk), rebuilt.get_loss(pk));
+                }
+                assert_eq!(counts, [if sym { 4 } else { 2 }; 3]);
+                if sym {
+                    assert!(symmetry_error(&sep.prob.save()) < 1e-3);
+                }
+            }
+        }
+    }
 
     #[test]
     fn stall_requires_a_feasible_layout_and_the_full_interval() {

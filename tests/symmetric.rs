@@ -208,13 +208,29 @@ fn symmetric_cells_deadline_and_rotation_fallbacks() {
     let input = base.with_extension("input.json");
     let output = base.with_extension("output.json");
     let free = THREE.replace(r#","angles":[0,180]"#, "");
+    let limited = |angles: &str| {
+        free.replace(
+            r#""quantity":1"#,
+            &format!(r#""quantity":1,"angles":[{angles}]"#),
+        )
+    };
+    let halves = limited("0,180");
+    let quarters = limited("0,90,180,270");
+    let fixed = THREE.replace("[0,180]", "[0]");
+    let unpaired = THREE.replace("[0,180]", "[0,90]");
     for (text, angles, mode, count, waves) in [
         (free.as_str(), "continuous", "6", 6, 2),
         (&free, "continuous", "auto", 1, 1),
         (&free, "continuous", "0", 0, 1),
-        (THREE, "continuous", "auto", 0, 1),
-        (&free, "0,180", "6", 0, 1),
-        (THREE, "0,180", "6", 0, 1),
+        (THREE, "continuous", "auto", 1, 1),
+        (&free, "0,180", "6", 6, 2),
+        (THREE, "0,180", "6", 6, 2),
+        (&halves, "continuous", "6", 6, 2),
+        (&quarters, "continuous", "6", 6, 2),
+        (&fixed, "continuous", "auto", 0, 1),
+        (&unpaired, "continuous", "6", 0, 1),
+        (&fixed, "0,180", "6", 0, 1),
+        (&free, "0,90", "6", 0, 1),
     ] {
         fs::write(&input, text).unwrap();
         let start = Instant::now();

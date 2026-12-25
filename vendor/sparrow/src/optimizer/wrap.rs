@@ -467,6 +467,29 @@ impl Search {
         min
     }
 
+    // HPFN: opt-in exploration shakes; default keeps upstream behaviour.
+    fn shake(&mut self, cfg: &ExplorationConfig, cutoff: f32, rng: &mut Generator) {
+        let Some(action) = super::shake::draw(cfg.shake, self.window.mirror.fixed_height, rng) else {
+            return self.swap(cutoff, rng);
+        };
+        let Some(seed) = (0..self.poses.len())
+            .filter(|&i| self.inst.item(self.indices[i]).shape_cd().surrogate().convex_hull_area >= cutoff)
+            .choose(rng) else { return };
+        // Only free rows participate. Test every image, but place each row once.
+        let orbits = self.keys[..self.poses.len()].iter().enumerate()
+            .map(|(i, keys)| keys.iter().map(move |&(pk, _)| (pk, i)));
+        let moves = super::shake::plan(
+            &self.layout, self.keys[seed][0].0, action, self.region(), orbits,
+        );
+        if moves.is_empty() {
+            return self.swap(cutoff, rng);
+        }
+        for (_, i, dt) in moves {
+            self.place(i, dt);
+            self.row(i, 0);
+        }
+    }
+
     fn swap(&mut self, cutoff: f32, rng: &mut Generator) {
         if self.poses.len() < 2 {
             return;
@@ -536,7 +559,8 @@ impl Search {
                 }
                 let draw = distribution.sample(rng).abs().min(0.999);
                 self.reset(period, &pool[(draw * pool.len() as f32) as usize].1, false);
-                self.swap(cutoff, rng);
+                // HPFN: opt-in exploration shakes; default keeps upstream behaviour.
+                self.shake(cfg, cutoff, rng);
             }
         }
         best.ok_or_else(|| anyhow::anyhow!("no feasible periodic layout"))
@@ -681,6 +705,118 @@ pub(super) mod tests {
         import_instance,
     };
     use rand::RngExt;
+
+    // HPFN: opt-in exploration shakes; default keeps upstream behaviour.
+    use super::super::shake::tests::{fixture as pieces, TYPES, WIDTH, MODES, check_example, check_loss};
+    use crate::config::Shake;
+
+    fn disrupt(s: &mut Search, cfg: &ExplorationConfig, rng: &mut Generator) {
+        s.shake(cfg, super::super::explore::large_cutoff(&s.inst, cfg), rng);
+    }
+
+    fn periodic(sym: bool, angles: Option<&[f32]>, n: usize) -> Search {
+        let (inst, mut poses) = pieces(sym, angles);
+        let mut s = Search::new(inst, WIDTH, sym, TYPES[..n].to_vec(), None).unwrap();
+        for dt in &mut poses {
+            *dt = at_x(*dt, dt.translation().0 + s.window.x0);
+        }
+        s.reset(WIDTH, &poses[..n], false);
+        s
+    }
+
+    #[test]
+    fn wrap_swap_draw_sequence() {
+        // Seed 71, pre-change swapped rows and next RNG word at each iteration.
+        for mode in [DEFAULT_SPARROW_CONFIG.expl_cfg.shake, Shake::Swap] {
+            let mut s = periodic(false, None, 6);
+            let mut expected = s.poses.clone();
+            let mut rng = Generator::seed_from_u64(71);
+            let cfg = ExplorationConfig { shake: mode, ..DEFAULT_SPARROW_CONFIG.expl_cfg };
+            for (a, b, next) in [
+                (3, 5, 5423522695325379629), (0, 5, 10106530784212278358),
+                (2, 3, 17412595359648114545), (0, 5, 15403844782087696998),
+                (0, 5, 4878454194881831710), (0, 5, 11826153807522580152),
+                (2, 3, 4292791016198503838), (2, 3, 9818624061706076137),
+            ] {
+                disrupt(&mut s, &cfg, &mut rng);
+                expected.swap(a, b);
+                assert_eq!(rng.clone().next_u64(), next);
+                assert_eq!(s.poses, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn wrap_turn_and_flip_examples() {
+        for shake in [Shake::Turn, Shake::Flip] {
+            let mut s = periodic(false, Some(&[0., 180.]), 2);
+            let mut cfg = DEFAULT_SPARROW_CONFIG.expl_cfg;
+            cfg.shake = shake;
+            cfg.large_item_ch_area_cutoff_percentile = 0.;
+            disrupt(&mut s, &cfg, &mut Generator::seed_from_u64(71));
+            let p = s.layout.placed_items();
+            check_example(&p[s.keys[0][0].0], &p[s.keys[1][0].0], s.window.x0, shake == Shake::Flip);
+        }
+    }
+
+    #[test]
+    fn wrap_turn_keeps_a_seam_crossing_box() {
+        let mut s = periodic(false, None, 1);
+        let x = s.window.x0 + 20.;
+        s.reset(WIDTH, &[Dt::new(0., (x, 100.))], false);
+        let before = s.layout.placed_items()[s.keys[0][0].0].shape().bbox();
+        assert!(before.x_min < s.window.x0);
+        let cfg = ExplorationConfig { shake: Shake::Turn, ..DEFAULT_SPARROW_CONFIG.expl_cfg };
+        disrupt(&mut s, &cfg, &mut Generator::seed_from_u64(71));
+        let after = s.layout.placed_items()[s.keys[0][0].0].shape().bbox();
+        assert!((before.x_min - after.x_min).abs() < 1e-3);
+        assert!((before.x_max - after.x_max).abs() < 1e-3);
+        assert!((s.poses[0].rotation() - std::f32::consts::PI).abs() < 1e-6);
+    }
+
+    #[test]
+    fn wrap_fixed_rotation_falls_back_to_swap() {
+        for shake in [Shake::Turn, Shake::Flip] {
+            let mut s = periodic(false, Some(&[0.]), 2);
+            let before = s.poses.clone();
+            let cfg = ExplorationConfig { shake, ..DEFAULT_SPARROW_CONFIG.expl_cfg };
+            disrupt(&mut s, &cfg, &mut Generator::seed_from_u64(71));
+            assert!(s.poses.into_iter().eq(before.into_iter().rev()));
+        }
+    }
+
+    #[test]
+    fn wrap_shakes_preserve_orbits_and_tracker() {
+        for sym in [false, true] {
+            let mut s = periodic(sym, None, 6);
+            let mut rebuilt = periodic(sym, None, 6);
+            let mut rng = Generator::seed_from_u64(71);
+            for shake in MODES.into_iter().cycle().take(400) {
+                let cfg = ExplorationConfig { shake, ..DEFAULT_SPARROW_CONFIG.expl_cfg };
+                disrupt(&mut s, &cfg, &mut rng);
+                rebuilt.reset(WIDTH, &s.poses, false);
+                check_loss(s.ct.get_total_loss(), rebuilt.ct.get_total_loss());
+                assert_eq!(s.ct.pk_idx_map.len(), s.layout.placed_items().len());
+                let items = s.layout.placed_items();
+                for (i, keys) in s.keys.iter().enumerate() {
+                    let p = &items[keys[0].0];
+                    assert_eq!(p.item().idx(), TYPES[i]);
+                    check_loss(s.ct.get_loss(keys[0].0), rebuilt.ct.get_loss(rebuilt.keys[i][0].0));
+                    if sym {
+                        let mate = s.window.wrap(image(p.d_transf(), &s.window.mirror));
+                        assert!(keys[1..].iter().any(|&(pk, _)| {
+                            let dt = items[pk].d_transf();
+                            let (x, y) = dt.translation();
+                            (x - mate.translation().0).abs() < 1e-3
+                                && (y - mate.translation().1).abs() < 1e-3
+                                && (dt.rotation() - mate.rotation()).abs() < 1e-3
+                                && items[pk].item().idx() == TYPES[i]
+                        }));
+                    }
+                }
+            }
+        }
+    }
 
     pub(in crate::optimizer) fn fixture(sym: bool) -> Search {
         fixture_with_slack(sym, None)

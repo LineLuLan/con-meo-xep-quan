@@ -24,6 +24,8 @@ pub mod explore;
 pub mod compress;
 pub mod wrap;
 pub mod ends;
+// HPFN: opt-in exploration shakes; default keeps upstream behaviour.
+mod shake;
 
 /// Algorithm 11 from https://doi.org/10.48550/arXiv.2509.13329
 ///

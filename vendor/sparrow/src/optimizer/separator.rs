@@ -81,7 +81,8 @@ pub fn partner(prob: &SPProblem, pk: PItemKey) -> PItemKey {
 
 // A transient matching for operations over a frozen layout. Discard before
 // moving anything. Coincident copies must each consume a distinct partner.
-fn pairs(items: &SlotMap<PItemKey, PlacedItem>, strip: &Strip) -> Vec<(PItemKey, PItemKey)> {
+// HPFN: opt-in exploration shakes; default keeps upstream behaviour.
+pub(super) fn pairs(items: &SlotMap<PItemKey, PlacedItem>, strip: &Strip) -> Vec<(PItemKey, PItemKey)> {
     let mut used = SecondaryMap::new();
     let mut result = Vec::with_capacity(items.len() / 2);
     for pk in items.keys() {
