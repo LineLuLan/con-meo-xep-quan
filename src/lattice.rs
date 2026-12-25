@@ -997,6 +997,7 @@ fn build_best(
     end: Instant,
     plain_only: bool,
 ) -> Result<Warm, String> {
+    inst.require_rectangle()?;
     if job.n_sets == 0 || job.workers == 0 {
         return Err("sets and workers must be positive".into());
     }

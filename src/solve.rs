@@ -360,7 +360,7 @@ impl Options {
         }
     }
 
-    fn publish(&self, phase: &'static str, best_n: usize) {
+    pub(crate) fn publish(&self, phase: &'static str, best_n: usize) {
         if let Some(progress) = &self.progress {
             *progress.lock().unwrap() = Progress { phase, best_n };
         }
@@ -442,7 +442,7 @@ impl Options {
 // Search moves its one reference into Outcome. Engine lanes and before()
 // workers acquire their own before spawn, including late starts and panics.
 #[derive(Debug, Default)]
-pub struct LiveLanes(Arc<()>);
+pub struct LiveLanes(pub(crate) Arc<()>);
 
 impl LiveLanes {
     pub fn count(&self) -> usize {
@@ -499,7 +499,7 @@ impl Best {
 
 // Validation and repair have no cancellation API. Bound the caller's wait
 // and keep late results isolated from the store, just like engine lanes.
-fn before<T: Send + 'static>(
+pub(crate) fn before<T: Send + 'static>(
     cutoff: Instant,
     live_lanes: &LiveLanes,
     work: impl FnOnce() -> T + Send + 'static,
@@ -526,7 +526,7 @@ fn before<T: Send + 'static>(
     }
 }
 
-fn checked(inst: &Instance, mut sol: Solution) -> Result<(usize, Solution), String> {
+pub(crate) fn checked(inst: &Instance, mut sol: Solution) -> Result<(usize, Solution), String> {
     let mut report = validate(inst, &emit(inst, &sol), Mode::Strict)?;
     if report.ne > 0 {
         sol = repair(inst, &sol, Mode::Strict)?;
@@ -2948,6 +2948,16 @@ fn cutoffs(start: Instant, budget: Duration) -> Result<(Instant, Instant), Strin
 }
 
 fn run(inst: &Instance, opts: &Options, start: Instant, engine: Engine) -> Result<Outcome, String> {
+    run_tracked(inst, opts, start, engine, LiveLanes::default())
+}
+
+pub(crate) fn run_tracked(
+    inst: &Instance,
+    opts: &Options,
+    start: Instant,
+    engine: Engine,
+    live_lanes: LiveLanes,
+) -> Result<Outcome, String> {
     crate::engine::check_range_step(opts.range_step_deg)?;
     if let SymmetricCells::Fixed(n) = opts.symmetric_cells
         && n > MAX_SYMMETRIC_CELLS
@@ -3044,6 +3054,9 @@ fn run(inst: &Instance, opts: &Options, start: Instant, engine: Engine) -> Resul
         duration(secs)?;
     }
     sparrow_overrides()?;
+    if inst.sheet().is_some() {
+        return crate::outline::solve(inst, opts, start, budget, live_lanes);
+    }
     let (stop, drain_until) = cutoffs(start, budget)?;
     let cancel = Arc::new(AtomicBool::new(false));
     let attempt = Arc::new(Mutex::new(cancel.clone()));
@@ -3055,7 +3068,7 @@ fn run(inst: &Instance, opts: &Options, start: Instant, engine: Engine) -> Resul
         jammed_starts: BTreeSet::new(),
         squeeze_job: crate::squeeze::squeeze,
         engine,
-        live_lanes: LiveLanes::default(),
+        live_lanes,
         stop,
         reach_end,
         cancel: cancel.clone(),

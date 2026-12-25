@@ -2,6 +2,7 @@ use crate::{
     Instance, Solution,
     geom::{self, Bounds, Point},
     io::emit,
+    sheet::{Shape, crossing},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -45,10 +46,6 @@ struct Submitted {
     center: Option<Point>,
 }
 
-enum Shape {
-    Polygon(Vec<Point>),
-    Circle(Point, f64),
-}
 impl Shape {
     fn bounds(&self) -> Bounds {
         match self {
@@ -68,6 +65,182 @@ impl Shape {
             }
             (Circle(c, r), Circle(d, s)) => geom::circle_distance(*c, *r, *d, *s),
         }
+    }
+}
+
+fn deep(p: Point, poly: &[Point], border: f64) -> bool {
+    geom::contains(poly, p)
+        && geom::edges(poly).all(|(a, b)| geom::point_segment2(p, a, b) > border * border)
+}
+
+fn along(a: Point, b: Point, t: f64) -> Point {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+}
+
+// A horizontal cut between consecutive vertex heights has no vertex
+// ambiguities. Its first two crossings bound an open interior interval.
+fn interior(poly: &[Point]) -> Option<Point> {
+    // Use the widest slab so nearly horizontal fitted edges cannot
+    // round the scanline onto an extreme vertex.
+    let mut ys: Vec<_> = poly.iter().map(|p| p[1]).collect();
+    ys.sort_unstable_by(f64::total_cmp);
+    let slab = ys
+        .windows(2)
+        .max_by(|a, b| (a[1] - a[0]).total_cmp(&(b[1] - b[0])))?;
+    let y = slab[0].midpoint(slab[1]);
+    let mut xs: Vec<_> = geom::edges(poly)
+        .filter(|(a, b)| (a[1] > y) != (b[1] > y))
+        .map(|(a, b)| along(a, b, (y - a[1]) / (b[1] - a[1]))[0])
+        .collect();
+    xs.sort_unstable_by(f64::total_cmp);
+    xs.chunks_exact(2).find_map(|pair| {
+        let x = pair[0].midpoint(pair[1]);
+        (pair[0] < x && x < pair[1]).then_some([x, y])
+    })
+}
+
+fn split_edge(a: Point, b: Point, other: &[Point], border: f64, cuts: &mut Vec<f64>) {
+    let ab = geom::sub(b, a);
+    let len2 = geom::dot(ab, ab);
+    for (c, d) in geom::edges(other) {
+        if let Some(t) = crossing(a, b, c, d) {
+            cuts.push(t);
+        }
+        if len2 > 0. && geom::point_segment2(c, a, b) <= border * border {
+            cuts.push((geom::dot(geom::sub(c, a), ab) / len2).clamp(0., 1.));
+        }
+    }
+}
+
+fn samples(a: Point, b: Point, cuts: &mut Vec<f64>, test: &impl Fn(Point) -> bool) -> bool {
+    cuts.extend([0., 1.]);
+    cuts.sort_unstable_by(f64::total_cmp);
+    cuts.dedup();
+    test(a)
+        || cuts
+            .windows(2)
+            .any(|w| test(along(a, b, w[0].midpoint(w[1]))) || test(along(a, b, w[1])))
+}
+
+fn boundary_hit(p: &[Point], q: &[Point], border: f64, test: impl Fn(Point) -> bool) -> bool {
+    let mut cuts = Vec::new();
+    geom::edges(p).any(|(a, b)| {
+        cuts.clear();
+        split_edge(a, b, q, border, &mut cuts);
+        samples(a, b, &mut cuts, &test)
+    })
+}
+
+impl Shape {
+    fn covers(&self, p: Point) -> bool {
+        match self {
+            Self::Polygon(v) => geom::contains(v, p),
+            Self::Circle([x, y], r) => (p[0] - x).hypot(p[1] - y) <= *r,
+        }
+    }
+
+    fn enters(&self, forbidden: &Self, border: f64) -> bool {
+        use Shape::*;
+        let q = match forbidden {
+            Circle(c, r) => {
+                // Depth in a disk is maximized at the nearest point of the piece.
+                let distance = match self {
+                    Circle(d, s) => ((c[0] - d[0]).hypot(c[1] - d[1]) - s).max(0.),
+                    Polygon(p) => geom::circle_polygon_distance(*c, 0., p),
+                };
+                return r - distance > border;
+            }
+            Polygon(q) => q,
+        };
+        let witness = |p| self.covers(p) && deep(p, q, border);
+        match self {
+            Circle(c, r) => {
+                if geom::circle_polygon_distance(*c, *r, q) > 0. {
+                    return false;
+                }
+                if deep(*c, q, border) {
+                    return true;
+                }
+            }
+            Polygon(p) => {
+                if interior(p).is_some_and(|x| deep(x, q, border))
+                    || boundary_hit(p, q, border, |x| deep(x, q, border))
+                {
+                    return true;
+                }
+                // Split both ways, including projected vertices on collinear
+                // runs. A covered hole vertex is a candidate, but the depth
+                // must be measured into the hole, even for a very thin hole.
+                if boundary_hit(q, p, border, |[x, y]| {
+                    let d = 2. * border;
+                    geom::contains(p, [x, y])
+                        && [[x - d, y], [x + d, y], [x, y - d], [x, y + d]]
+                            .into_iter()
+                            .any(witness)
+                }) {
+                    return true;
+                }
+            }
+        }
+        interior(q).is_some_and(witness) || self.offset_hit(q, border)
+    }
+
+    // Crossings and midpoints alone need not find a deep point in a
+    // concavity. Thicken the forbidden boundary by an axis-aligned square
+    // of half-width 2b. Its union boundary is between 2b and sqrt(8)b
+    // from the polygon boundary. From a point at depth >= 4b, follow a
+    // path in the piece to its tested interior point. Unless that point
+    // already proves overlap, the path first hits an exposed strip edge
+    // inside the polygon. Split there at strip and piece crossings: each
+    // exposed subsegment stays exposed and membership is constant between
+    // cuts. Test endpoints too. For a disk use the closest point on each
+    // subsegment. Every rejection has a witness in the piece deeper than b.
+    fn offset_hit(&self, q: &[Point], border: f64) -> bool {
+        let d = 2. * border;
+        let bounds = self.bounds();
+        let mut strips = Vec::new();
+        for (a, b) in geom::edges(q) {
+            if bounds.distance2(Bounds::of([a, b])) > 2. * d * d {
+                continue;
+            }
+            let corners = [a, b].map(|[x, y]| {
+                [
+                    [x - d, y - d],
+                    [x + d, y - d],
+                    [x + d, y + d],
+                    [x - d, y + d],
+                ]
+            });
+            let hull = geom::convex_hull(corners.as_flattened());
+            strips.extend(
+                geom::edges(&hull).filter(|&(c, e)| bounds.distance2(Bounds::of([c, e])) == 0.),
+            );
+        }
+        let mut cuts = Vec::new();
+        for &(a, b) in &strips {
+            cuts.clear();
+            let ab = Bounds::of([a, b]);
+            for &(c, d) in &strips {
+                if ab.distance2(Bounds::of([c, d])) == 0.
+                    && let Some(t) = crossing(a, b, c, d)
+                {
+                    cuts.push(t);
+                }
+            }
+            match self {
+                Self::Polygon(p) => split_edge(a, b, p, border, &mut cuts),
+                Self::Circle(c, _) => {
+                    let dir = geom::sub(b, a);
+                    cuts.push(
+                        (geom::dot(geom::sub(*c, a), dir) / geom::dot(dir, dir)).clamp(0., 1.),
+                    );
+                }
+            }
+            if samples(a, b, &mut cuts, &|x| self.covers(x) && deep(x, q, border)) {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -179,6 +352,12 @@ fn validate_inner<const LIMITED: bool>(
             || bounds.lo[1] < -border
             || bounds.hi[0] > inst.l + border
             || bounds.hi[1] > inst.w + border
+            || inst.sheet().is_some_and(|sheet| {
+                sheet
+                    .forbidden()
+                    .iter()
+                    .any(|f| bounds.distance2(f.bounds()) == 0. && shape.enters(f, border))
+            })
         {
             violations
                 .entry(id)
@@ -203,7 +382,7 @@ fn validate_inner<const LIMITED: bool>(
     let min_gap = gaps(&mut items, threshold, &mut violations);
     let ne = violations.len();
     let n_valid = n_total - ne;
-    let wa = inst.l * inst.w - n_valid as f64 * inst.set_area();
+    let wa = inst.usable_area() - n_valid as f64 * inst.set_area();
     Ok(Report {
         n_total,
         n_valid,

@@ -57,3 +57,10 @@ bypass these overrides.
   about its box centre. A jump relocates it and carries enclosed pieces
   back to its old pose. A flip turns a neighbourhood about the seed's box
   centre. Each orbit moves once. Targeted race jobs ignore this override.
+- HPFN: `Separator::try_new` supports fixed-width separation with
+  `SeparatorConfig::pinned_from`. Imported item indices at or above the
+  threshold stay fixed. The tracker and its assertions ignore fixed/fixed
+  and fixed/exterior contacts, preserving movable/fixed losses and GLS
+  weights. Check the returned tracker's total loss for feasibility.
+  Pinned strikes poll cancellation each iteration. Symmetric separation
+  rejects pins. The default `None` retains ordinary search order.

@@ -236,11 +236,15 @@ impl Terminator for Stop<'_> {
     }
 }
 
+fn circle_sides(r: f64) -> f64 {
+    (PI / (r / (r + 0.005)).acos()).ceil()
+}
+
 fn polygon(piece: &PieceType) -> ExtSPolygon {
     if let Some(r) = piece.radius {
         // Apothem >= r even after f32 rounding. Reserve half the 0.01 mm
         // radial allowance for rounding and the small outward margin.
-        let sides = (PI / (r / (r + 0.005)).acos()).ceil() as usize;
+        let sides = circle_sides(r) as usize;
         let outer = r * (1. + f64::from(f32::EPSILON)) / (PI / sides as f64).cos();
         ExtSPolygon(
             (0..sides)
@@ -334,10 +338,18 @@ impl StripJob {
 // Report impossible sample counts before a lane can swallow the error.
 // Ranges span less than a turn, so ordinary steps need no scan.
 fn check_sampling(inst: &Instance, angles: &Angles, step: f64) -> Result<(), String> {
+    check_sampling_for(inst.types(), angles, step)
+}
+
+fn check_sampling_for<'a>(
+    types: impl IntoIterator<Item = &'a PieceType>,
+    angles: &Angles,
+    step: f64,
+) -> Result<(), String> {
     const MAX_SAMPLES: usize = 3600;
     check_range_step(step)?;
     if range_sample_count(0., 360., step) > MAX_SAMPLES {
-        for t in inst.types() {
+        for t in types {
             if let Rot::Range { min, max } = t.rot
                 && t.radius.is_none()
                 && range_sample_count(min, max, step) > MAX_SAMPLES
@@ -404,6 +416,10 @@ pub(crate) fn allows_half_turns(inst: &Instance, angles: &Angles, range_step_deg
     })
 }
 
+fn strip_dimension(size: f64, origin: f64) -> f32 {
+    ((size + 2. * origin) as f32).next_up().next_up()
+}
+
 fn external(inst: &Instance, job: &StripJob) -> Result<ExtSPInstance, String> {
     job.check_sampling(inst)?;
     let mut items: Vec<_> = inst
@@ -446,7 +462,7 @@ fn external(inst: &Instance, job: &StripJob) -> Result<ExtSPInstance, String> {
         items,
         // Leave two f32 steps for contact rounding at exact fits (one per
         // edge). Restore the physical margin on export in f64.
-        strip_height: ((inst.w + 2. * shift(job)) as f32).next_up().next_up(),
+        strip_height: strip_dimension(inst.w, shift(job)),
         min_item_separation: job.min_sep as f32,
     })
 }
@@ -926,9 +942,234 @@ pub(crate) fn import_job(
     spp::import_instance(&importer, &external(inst, job)?).map_err(|e| format!("strip input: {e}"))
 }
 
+pub(crate) fn sheet_polygon(piece: &PieceType) -> Result<ExtSPolygon, String> {
+    if let Some(r) = piece.radius
+        && !(3. ..=2048.).contains(&circle_sides(r))
+    {
+        return Err(format!("{}: unrepresentable circle", piece.id));
+    }
+    let poly = polygon(piece);
+    let mut points: Vec<_> = poly
+        .0
+        .iter()
+        .map(|&(x, y)| [f64::from(x), f64::from(y)])
+        .collect();
+    crate::sheet::check_polygon(&mut points, &piece.id)?;
+    let area = geom::area(&points) as f32;
+    if !area.is_finite() || area <= 0. || geom::edges(&points).any(|(a, b)| a == b) {
+        return Err(format!("{}: degenerate f32 geometry", piece.id));
+    }
+    Ok(poly)
+}
+
+/// Fixed-width separation only. Jagua inflates both pieces and obstacles by
+/// half of StripJob's separation, so the search leaves roughly min_sep at
+/// cutouts. The exact sheet validator permits boundary contact.
+pub fn separate_on_sheet(
+    inst: &Instance,
+    poses: &[Placement],
+    angles: &Angles,
+    range_step_deg: f64,
+    seed: u64,
+    workers: usize,
+    stop: &impl Terminator,
+) -> Result<Option<Vec<Placement>>, String> {
+    use crate::sheet::Shape;
+    if poses.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let sheet = inst.sheet().ok_or("missing sheet")?;
+    if workers == 0 || !inst.allows_poses(poses) {
+        return Err("invalid sheet worker count or rotation".into());
+    }
+    let job = StripJob {
+        angles: angles.clone(),
+        range_step_deg,
+        seed,
+        workers,
+        ..StripJob::default()
+    };
+    let cfg = search_config(&job)?;
+    let origin = shift(&job);
+    let mut counts = vec![0u64; inst.types().len()];
+    let mut placed_items = Vec::with_capacity(poses.len());
+    let place = |item_id, x: f64, y: f64, theta: f64| {
+        let (x, y, rotation) = (
+            (x + origin) as f32,
+            (y + origin) as f32,
+            theta.to_degrees() as f32,
+        );
+        if ![x, y, rotation].into_iter().all(f32::is_finite) {
+            return Err("nonfinite sheet pose");
+        }
+        Ok(ExtPlacedItem {
+            item_id,
+            transformation: ExtTransformation {
+                reflected: false,
+                rotation,
+                translation: (x, y),
+            },
+        })
+    };
+    for p in poses {
+        *counts.get_mut(p.type_idx).ok_or("unknown sheet piece")? += 1;
+        placed_items.push(place(p.type_idx as u64, p.tx, p.ty, p.theta)?);
+    }
+    check_sampling_for(
+        inst.types()
+            .iter()
+            .zip(&counts)
+            .filter_map(|(t, &n)| (n > 0).then_some(t)),
+        angles,
+        range_step_deg,
+    )?;
+    let mut items = Vec::new();
+    let mut add = |id, piece: &PieceType, demand| -> Result<(), String> {
+        items.push(DemandItem {
+            demand,
+            base: ExtItem {
+                id,
+                orientation: ExtOrientation {
+                    rotation: rotation(piece, angles, range_step_deg),
+                    reflection_axes: vec![],
+                },
+                shape: ExtShape::SimplePolygon(sheet_polygon(piece)?),
+                min_quality: None,
+            },
+        });
+        Ok(())
+    };
+    for (i, &count) in counts.iter().enumerate() {
+        if count > 0 {
+            add(i as u64, &inst.types()[i], count)?;
+        }
+    }
+    let first = inst.types().len() as u64;
+    let rect = [[0., 0.], [inst.l, 0.], [inst.l, inst.w], [0., inst.w]];
+    for (i, shape) in sheet.forbidden().iter().enumerate() {
+        let (verts, radius, [x, y]) = match shape {
+            Shape::Polygon(v) => {
+                if geom::polygon_distance(v, &rect) > 0. {
+                    continue;
+                }
+                (v.clone(), None, [0., 0.])
+            }
+            Shape::Circle(c, r) => {
+                if geom::circle_polygon_distance(*c, *r, &rect) > 0. {
+                    continue;
+                }
+                (vec![], Some(*r), *c)
+            }
+        };
+        let id = first + i as u64;
+        let obstacle = PieceType {
+            id: format!("obstacle {i}"),
+            verts,
+            radius,
+            qty: 1,
+            rot: Rot::List(vec![0.]),
+        };
+        add(id, &obstacle, 1)?;
+        placed_items.push(place(id, x, y, 0.)?);
+    }
+    // A finite translation can collapse edges, flatten a polygon or
+    // create a self-intersection after f32 rounding.
+    // IDs may have gaps, so resolve them against the ordered external items.
+    let mut points = Vec::new();
+    for pose in &placed_items {
+        if stop.kill() {
+            return Ok(None);
+        }
+        let i = items
+            .binary_search_by_key(&pose.item_id, |item| item.base.id)
+            .map_err(|_| "unknown sheet item")?;
+        let ExtShape::SimplePolygon(poly) = &items[i].base.shape else {
+            unreachable!()
+        };
+        let (sin, cos) = pose.transformation.rotation.to_radians().sin_cos();
+        let (tx, ty) = pose.transformation.translation;
+        points.clear();
+        points.extend(poly.0.iter().map(|&(x, y)| {
+            [
+                f64::from(x * cos - y * sin + tx),
+                f64::from(x * sin + y * cos + ty),
+            ]
+        }));
+        if geom::edges(&points).any(|(a, b)| a == b) {
+            return Err("degenerate shifted sheet pose".into());
+        }
+        crate::sheet::check_polygon(&mut points, "shifted sheet pose")?;
+    }
+    let importer = Importer::new(
+        cfg.cde_config,
+        cfg.poly_simpl_tolerance,
+        cfg.narrow_concavity_cutoff_ratio,
+    );
+    let input = ExtSPInstance {
+        name: "sheet".into(),
+        items,
+        strip_height: strip_dimension(inst.w, origin),
+        min_item_separation: job.min_sep as f32,
+    };
+    let instance =
+        spp::import_instance(&importer, &input).map_err(|e| format!("sheet input: {e}"))?;
+    let mut config = cfg.expl_cfg.separator_config;
+    // Jagua compacts the indices after dropping zero demand. Even when
+    // all holes are exterior, keep polling the terminator inside strikes.
+    config.pinned_from = Some(
+        instance
+            .items
+            .iter()
+            .position(|(it, _)| it.external_id() >= first)
+            .unwrap_or(instance.items.len()),
+    );
+    let warm = ExtSPSolution {
+        strip_width: strip_dimension(inst.l, origin),
+        layout: ExtLayout {
+            container_id: 0,
+            placed_items,
+            density: 0.,
+        },
+        density: 0.,
+        run_time_sec: 0,
+    };
+    let initial =
+        spp::import_solution(&instance, &warm).map_err(|e| format!("sheet poses: {e}"))?;
+    let mut prob = SPProblem::new(instance).map_err(|e| e.to_string())?;
+    prob.restore(&initial);
+    let mut sep = Separator::try_new(prob, Xoshiro256PlusPlus::seed_from_u64(seed), config)
+        .map_err(|e| e.to_string())?;
+    let (solution, tracker) = sep.separate(stop, &mut DummySolListener);
+    if tracker.get_total_loss() != 0. || stop.kill() {
+        return Ok(None);
+    }
+    let mut result = Vec::with_capacity(poses.len());
+    for item in spp::export(&solution, solution.time_stamp)
+        .layout
+        .placed_items
+    {
+        if item.item_id >= first {
+            continue;
+        }
+        let type_idx = item.item_id as usize;
+        let t = item.transformation;
+        let count = &mut counts[type_idx];
+        *count -= 1;
+        result.push(Placement {
+            type_idx,
+            set_id: (*count / u64::from(inst.types()[type_idx].qty) + 1) as u32,
+            theta: f64::from(t.rotation).to_radians(),
+            tx: f64::from(t.translation.0) - origin,
+            ty: f64::from(t.translation.1) - origin,
+        });
+    }
+    Ok(Some(result))
+}
+
 /// Pack exactly the requested demand. The strip may extend past the sheet.
 /// A warm start must be complete, but squeezed seeds can overlap.
 pub fn solve_strip(inst: &Instance, job: &StripJob) -> Result<StripResult, String> {
+    inst.require_rectangle()?;
     let start = Instant::now();
     if job.n_sets == 0 || job.workers == 0 {
         return Err("sets and workers must be positive".into());

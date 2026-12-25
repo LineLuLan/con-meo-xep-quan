@@ -122,6 +122,7 @@ pub fn search_from(
     slack: Option<f32>,
     start: Instant,
 ) -> Result<Outcome, String> {
+    inst.require_rectangle()?;
     search(inst, sets, secs, seed, symmetric, slack, (start, None))
 }
 

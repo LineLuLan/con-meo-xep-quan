@@ -4,7 +4,9 @@ use hpfn::{
     engine::{Angles, StripJob, parse_angles, solve_strip},
     geom::Point,
     io::{emit, read_instance},
-    lattice, shelf,
+    lattice,
+    sheet::Shape,
+    shelf,
     solve::{LiveLanes, Options, format_trace, solve_from},
     squeeze::{SqueezeOptions, read_layout, squeeze},
     validate::{Mode, Report, repair, validate},
@@ -227,11 +229,12 @@ fn run_bytype(args: BytypeArgs, start: Instant) -> Result<bool, String> {
     let end = start.checked_add(budget).ok_or("deadline out of range")?;
     let stop = end - Duration::from_millis(750).min(budget / 5);
     let n = args.sets;
+    let inst = read_instance(args.input)?;
+    inst.require_rectangle()?;
     // Strip optimization polls between strikes. Bound the wait as well as
     // its internal timers. Only the main thread may write the output file.
     let (tx, rx) = std::sync::mpsc::channel();
     let work = move || -> Result<_, String> {
-        let inst = read_instance(args.input)?;
         let job = StripJob {
             n_sets: n,
             workers: args.workers,
@@ -399,6 +402,7 @@ fn run_squeeze(args: SqueezeArgs) -> Result<bool, String> {
         }
     }
     let inst = read_instance(&args.input)?;
+    inst.require_rectangle()?;
     let text =
         fs::read_to_string(&args.layout).map_err(|e| format!("{}: {e}", args.layout.display()))?;
     let mut sol = read_layout(&inst, &text)?;
@@ -546,6 +550,28 @@ fn render_svg(inst: &Instance, layout: &str, name: &str) -> Result<String, Strin
          <rect x=\"0\" y=\"0\" width=\"{l}\" height=\"{w}\" fill=\"white\" stroke=\"#263238\" stroke-width=\"2\" vector-effect=\"non-scaling-stroke\"/>\n\
          <g transform=\"translate(0 {w}) scale(1 -1)\">\n"
     );
+    if let Some(sheet) = inst.sheet() {
+        for shape in sheet.forbidden() {
+            match shape {
+                Shape::Circle([x, y], r) => {
+                    let _ = writeln!(
+                        svg,
+                        "<circle cx=\"{x}\" cy=\"{y}\" r=\"{r}\" fill=\"grey\"/>"
+                    );
+                }
+                Shape::Polygon(points) => {
+                    svg.push_str("<polygon points=\"");
+                    for (i, [x, y]) in points.iter().enumerate() {
+                        if i > 0 {
+                            svg.push(' ');
+                        }
+                        let _ = write!(svg, "{x},{y}");
+                    }
+                    svg.push_str("\" fill=\"grey\"/>\n");
+                }
+            }
+        }
+    }
     let mut sets = HashSet::new();
     for SvgPlacement {
         set_id,
@@ -591,7 +617,12 @@ fn render_svg(inst: &Instance, layout: &str, name: &str) -> Result<String, Strin
         .replace('<', "&lt;")
         .replace('>', "&gt;");
     let n = sets.len();
-    let density = 100. * n as f64 * inst.set_area() / (l * w);
+    let area = inst.usable_area();
+    let density = if area == 0. {
+        0.
+    } else {
+        100. * n as f64 * inst.set_area() / area
+    };
     let font_size = w * 0.035;
     let _ = writeln!(
         svg,
@@ -623,15 +654,31 @@ fn csv_name(name: &str) -> String {
     }
 }
 
+// Check every selected job before creating directories, truncating a CSV,
+// or accepting a resumed layout. Use the same instances for execution.
+fn selected_jobs(
+    paths: impl Iterator<Item = PathBuf>,
+    rectangles_only: bool,
+) -> Result<Vec<(PathBuf, Instance)>, String> {
+    paths
+        .map(|path| {
+            let inst = read_instance(&path)?;
+            if rectangles_only {
+                inst.require_rectangle()?;
+            }
+            Ok((path, inst))
+        })
+        .collect()
+}
+
 fn batch(dir: &Path, outdir: &Path, csv: &Path) -> Result<(), String> {
     let paths = inputs(dir)?;
     let mut rows = String::from("file,n_max,n,density,ms,valid_checker,valid_strict,min_gap\n");
-    for path in paths {
+    for (path, inst) in selected_jobs(paths.into_iter(), true)? {
         let name = path
             .file_name()
             .and_then(|v| v.to_str())
             .ok_or_else(|| format!("invalid filename: {}", path.display()))?;
-        let inst = read_instance(&path)?;
         let start = Instant::now();
         let (text, strict) =
             checked_output(&inst, shelf::solve(&inst)).map_err(|e| format!("{name}: {e}"))?;
@@ -642,7 +689,7 @@ fn batch(dir: &Path, outdir: &Path, csv: &Path) -> Result<(), String> {
         }
         write(&outdir.join(name), &text)?;
         let n = strict.n_valid;
-        let density = n as f64 * inst.set_area() / (inst.l * inst.w);
+        let density = n as f64 * inst.set_area() / inst.usable_area();
         let field = csv_name(name);
         let row = format!(
             "{field},{},{n},{density:.10},{ms:.10},{},{},{:.10}",
@@ -695,7 +742,11 @@ fn bench(
     resume: bool,
     opts: &Options,
 ) -> Result<(), String> {
-    let paths = inputs(dir)?;
+    let paths = inputs(dir)?
+        .into_iter()
+        .step_by(step.get())
+        .take(limit.unwrap_or(usize::MAX));
+    let jobs = selected_jobs(paths, false)?;
     if let Some(out_dir) = out_dir {
         fs::create_dir_all(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
     }
@@ -711,18 +762,13 @@ fn bench(
     let strategy = opts.strategy.to_possible_value().unwrap();
     let mut pending = Vec::new();
     let (mut total, mut upper, mut ratios, mut count, mut max_ms) = (0, 0, 0., 0usize, 0);
-    for path in paths
-        .into_iter()
-        .step_by(step.get())
-        .take(limit.unwrap_or(usize::MAX))
-    {
+    for (path, inst) in jobs {
         wait_for_lanes(&mut pending);
         let name = path
             .file_name()
             .and_then(|s| s.to_str())
             .ok_or_else(|| format!("invalid filename: {}", path.display()))?;
         let start = Instant::now();
-        let inst = read_instance(&path)?;
         let output = out_dir.map(|dir| dir.join(name));
         let existing = output
             .as_deref()
@@ -783,8 +829,12 @@ fn run(action: Action, start: Instant) -> Result<bool, String> {
             options,
             output,
         } => {
+            let inst = read_instance(input);
+            if let Ok(inst) = &inst {
+                inst.require_rectangle()?;
+            }
             let result = (|| -> Result<_, String> {
-                let inst = read_instance(input)?;
+                let inst = inst?;
                 let text = fs::read_to_string(&pattern)
                     .map_err(|e| format!("{}: {e}", pattern.display()))?;
                 let cell = read_layout(&inst, &text)?;
@@ -927,6 +977,7 @@ fn run(action: Action, start: Instant) -> Result<bool, String> {
             output,
         } => {
             let inst = read_instance(input)?;
+            inst.require_rectangle()?;
             let text =
                 fs::read_to_string(&layout).map_err(|e| format!("{}: {e}", layout.display()))?;
             let block = read_layout(&inst, &text)?;

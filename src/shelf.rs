@@ -133,11 +133,16 @@ fn pack(inst: &Instance, rects: &[Rectangle], n: u32, pad: f64) -> Option<Soluti
     Some(Solution { placements })
 }
 
+/// Returns an empty solution for a sheet outline or holes.
 pub fn solve(inst: &Instance) -> Solution {
     solve_until(inst, None)
 }
 
+/// Returns an empty solution for a sheet outline or holes.
 pub fn solve_until(inst: &Instance, deadline: Option<Instant>) -> Solution {
+    if inst.sheet().is_some() {
+        return Solution::default();
+    }
     let pad = inst.gap + 0.001;
     let mut rects = Vec::new();
     for (idx, p) in inst.types().iter().enumerate() {

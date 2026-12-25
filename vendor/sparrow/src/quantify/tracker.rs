@@ -14,6 +14,8 @@ use slotmap::SecondaryMap;
 #[derive(Debug, Clone)]
 pub struct CollisionTracker {
     pub size: usize,
+    // HPFN: item identity is independent of both placement key and matrix row.
+    pinned_from: Option<usize>,
     pub pk_idx_map: SecondaryMap<PItemKey, usize>,
     pub pair_collisions: PairMatrix,
     pub container_collisions: Vec<CTEntry>,
@@ -26,6 +28,7 @@ impl CollisionTracker {
     pub(crate) fn empty(size: usize) -> Self {
         Self {
             size,
+            pinned_from: None,
             pk_idx_map: SecondaryMap::new(),
             pair_collisions: PairMatrix::new(size),
             container_collisions: vec![CTEntry { weight: 1.0, loss: 0.0 }; size],
@@ -33,10 +36,19 @@ impl CollisionTracker {
     }
 
     pub fn new(l: &Layout) -> Self {
+        Self::with_pins(l, None)
+    }
+
+    pub(crate) fn pinned(&self, pi: &jagua_rs::entities::PlacedItem) -> bool {
+        self.pinned_from.is_some_and(|first| pi.item().idx() >= first)
+    }
+
+    pub(crate) fn with_pins(l: &Layout, pinned_from: Option<usize>) -> Self {
         let size = l.placed_items().len();
 
         // Create the tracker
         let mut ot = Self {
+            pinned_from,
             pk_idx_map: l.placed_items().keys().enumerate()
                 .map(|(i, pk)| (pk, i))
                 .collect(),
@@ -57,6 +69,12 @@ impl CollisionTracker {
         let idx = self.pk_idx_map[pk];
         let pi = &l.placed_items()[pk];
         let shape = pi.shape();
+
+        // HPFN: fixed items never move. Compute every movable/fixed entry
+        // from the movable side only, leaving the triangular matrix intact.
+        if self.pinned(pi) {
+            return;
+        }
 
         // Reset all current loss values for the item
         for i in 0..self.size {
@@ -93,6 +111,7 @@ impl CollisionTracker {
 
     pub fn restore_but_keep_weights(&mut self, cts: &CTSnapshot, layout: &Layout) {
         //Copy the loss and keys, but keep the weights
+        self.pinned_from = cts.pinned_from;
         self.pk_idx_map = cts.pk_idx_map.clone();
         self.pair_collisions.data.iter_mut()
             .zip(cts.pair_collisions.data.iter())

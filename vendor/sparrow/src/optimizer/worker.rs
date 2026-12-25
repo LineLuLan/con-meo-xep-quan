@@ -36,6 +36,8 @@ impl SeparatorWorker {
     pub fn move_items(&mut self) -> SepStats {
         // Collect all colliding items in a random order
         let candidates = self.prob.layout().placed_items().keys()
+            // HPFN: fixed items can have nonzero loss against movable pieces.
+            .filter(|pk| !self.ct.pinned(&self.prob.layout().placed_items()[*pk]))
             .filter(|pk| self.ct.get_loss(*pk) > 0.0)
             .collect_vec()
             .tap_mut(|v| v.shuffle(&mut self.rng));
@@ -94,6 +96,7 @@ impl SeparatorWorker {
 
     pub fn move_item(&mut self, pk: PItemKey, d_transf: DTransformation) -> PItemKey {
         debug_assert!(tracker_matches_layout(&self.ct, self.prob.layout()));
+        if self.ct.pinned(&self.prob.layout().placed_items()[pk]) { return pk; }
         if self.symmetric {
             return self.try_pair(pk, d_transf);
         }

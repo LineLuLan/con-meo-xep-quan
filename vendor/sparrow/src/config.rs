@@ -82,6 +82,7 @@ pub const DEFAULT_SPARROW_CONFIG: SparrowConfig = SparrowConfig {
         solution_pool_distribution_stddev: 0.25,
         separator_config: SeparatorConfig {
             symmetric: false,
+            pinned_from: None, // HPFN: ordinary strip search
             iter_no_imprv_limit: 200,
             strike_limit: 3,
             log_level: log::Level::Info,
@@ -101,6 +102,7 @@ pub const DEFAULT_SPARROW_CONFIG: SparrowConfig = SparrowConfig {
         shrink_decay: ShrinkDecayStrategy::TimeBased,
         separator_config: SeparatorConfig {
             symmetric: false,
+            pinned_from: None, // HPFN: ordinary strip search
             iter_no_imprv_limit: 100,
             strike_limit: 5,
             log_level: log::Level::Debug,

@@ -81,6 +81,7 @@ fn mean(points: &[Point]) -> Point {
 
 /// Recover the poses in a contest submission, preserving placement order.
 pub fn read_layout(inst: &Instance, text: &str) -> Result<Solution, String> {
+    inst.require_rectangle()?;
     #[derive(Deserialize)]
     struct Layout {
         placements: Vec<Item>,
@@ -535,7 +536,7 @@ fn length(inst: &Instance, sol: &Solution) -> f64 {
 }
 
 /// Shorten a separated layout. Cancellation is polled before every projection
-/// sweep.
+/// sweep. For a sheet outline or holes, return the input with reached=false.
 pub fn squeeze(
     inst: &Instance,
     sol: &Solution,
@@ -564,6 +565,10 @@ fn drive(
         sweeps: 0,
         rebuilds: 0,
     };
+    if inst.sheet().is_some() {
+        result.reached = false;
+        return result;
+    }
     // Keep the starting orientations fixed when grain limits apply.
     let rot_scale = if inst.has_limits() {
         0.

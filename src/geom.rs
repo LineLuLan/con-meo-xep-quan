@@ -1,12 +1,12 @@
 pub type Point = [f64; 2];
 
-fn sub(a: Point, b: Point) -> Point {
+pub(crate) fn sub(a: Point, b: Point) -> Point {
     [a[0] - b[0], a[1] - b[1]]
 }
-fn dot(a: Point, b: Point) -> f64 {
+pub(crate) fn dot(a: Point, b: Point) -> f64 {
     a[0] * b[0] + a[1] * b[1]
 }
-fn cross(a: Point, b: Point) -> f64 {
+pub(crate) fn cross(a: Point, b: Point) -> f64 {
     a[0] * b[1] - a[1] * b[0]
 }
 fn norm2(p: Point) -> f64 {
@@ -20,10 +20,13 @@ pub fn edges(v: &[Point]) -> impl Iterator<Item = (Point, Point)> + '_ {
     v.iter().copied().zip(v.iter().copied().cycle().skip(1))
 }
 pub fn area(v: &[Point]) -> f64 {
+    signed_area(v).abs()
+}
+
+pub(crate) fn signed_area(v: &[Point]) -> f64 {
     edges(v)
         .map(|(a, b)| cross(sub(a, v[0]), sub(b, v[0])))
         .sum::<f64>()
-        .abs()
         * 0.5
 }
 
@@ -124,7 +127,7 @@ pub fn fit(p: &[Point], q: &[Point]) -> Option<Fit> {
     })
 }
 
-fn point_segment2(p: Point, a: Point, b: Point) -> f64 {
+pub(crate) fn point_segment2(p: Point, a: Point, b: Point) -> f64 {
     let d = sub(b, a);
     let v = sub(p, a);
     let length2 = norm2(d);
@@ -149,7 +152,7 @@ pub fn contains(poly: &[Point], p: Point) -> bool {
     inside
 }
 
-fn segment_distance2(a: Point, b: Point, c: Point, d: Point) -> f64 {
+pub(crate) fn segment_distance2(a: Point, b: Point, c: Point, d: Point) -> f64 {
     let straddles = |x, y, u, v| {
         let dir = sub(y, x);
         let s = cross(dir, sub(u, x));

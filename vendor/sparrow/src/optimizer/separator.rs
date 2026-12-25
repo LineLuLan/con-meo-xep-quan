@@ -23,6 +23,8 @@ use rayon::ThreadPool;
 #[derive(Debug, Clone, Copy)]
 pub struct SeparatorConfig {
     pub symmetric: bool,
+    /// HPFN: imported item indices from here on are fixed obstacles.
+    pub pinned_from: Option<usize>,
     pub iter_no_imprv_limit: usize,
     pub strike_limit: usize,
     pub n_workers: usize,
@@ -118,12 +120,19 @@ pub(super) fn move_pair(
 pub(super) const SUBSTANTIAL_IMPROVEMENT: f32 = 0.98;
 
 impl Separator {
-    pub fn new(prob: SPProblem, mut rng: Xoshiro256PlusPlus, config: SeparatorConfig) -> Self {
+    pub fn new(prob: SPProblem, rng: Xoshiro256PlusPlus, config: SeparatorConfig) -> Self {
+        Self::try_new(prob, rng, config).expect("invalid separator configuration")
+    }
+
+    // HPFN: symmetric moves require a movable partner for every item.
+    pub fn try_new(prob: SPProblem, mut rng: Xoshiro256PlusPlus, config: SeparatorConfig) -> anyhow::Result<Self> {
+        anyhow::ensure!(!config.symmetric || config.pinned_from.is_none(),
+            "pinned obstacles are incompatible with symmetric separation");
         if config.symmetric {
             // Fail even for a collision-free layout with no move candidates.
             pairs(prob.layout().placed_items(), prob.strip());
         }
-        let ct = CollisionTracker::new(prob.layout());
+        let ct = CollisionTracker::with_pins(prob.layout(), config.pinned_from);
         let workers = (0..config.n_workers).map(|_|
             SeparatorWorker {
                 symmetric: config.symmetric,
@@ -141,7 +150,7 @@ impl Separator {
             Some(rayon::ThreadPoolBuilder::new().num_threads(config.n_workers).build().unwrap())
         };
 
-        Self {
+        Ok(Self {
             prob,
             rng,
             ct,
@@ -149,7 +158,7 @@ impl Separator {
             workers,
             config,
             thread_pool: pool,
-        }
+        })
     }
 
     /// Algorithm 9 from https://doi.org/10.48550/arXiv.2509.13329
@@ -175,6 +184,11 @@ impl Separator {
             debug!("[SEP] [s:{n_strikes},i:{n_iter}]     init_l: {}",FMT().fmt2(initial_strike_loss));
 
             while n_iter_no_improvement < self.config.iter_no_imprv_limit {
+                // HPFN: a single strike on a full sheet can exhaust the budget.
+                if self.config.pinned_from.is_some() && term.kill() {
+                    self.rollback(&min_loss_sol.0, Some(&min_loss_sol.1));
+                    break 'outer;
+                }
                 let (loss_before, w_loss_before) = (self.ct.get_total_loss(), self.ct.get_total_weighted_loss(),);
                 sep_stats += self.move_items_multi();
                 let (loss, w_loss) = (self.ct.get_total_loss(), self.ct.get_total_weighted_loss(),);
@@ -290,12 +304,13 @@ impl Separator {
             }
             None => {
                 //otherwise, rebuild it
-                self.ct = CollisionTracker::new(self.prob.layout());
+                self.ct = CollisionTracker::with_pins(self.prob.layout(), self.config.pinned_from);
             }
         }
     }
 
     pub fn move_item(&mut self, pk: PItemKey, d_transf: DTransformation) -> PItemKey {
+        if self.ct.pinned(&self.prob.layout().placed_items()[pk]) { return pk; }
         if self.config.symmetric {
             let mate = partner(&self.prob, pk);
             return move_pair(&mut self.prob, &mut self.ct, pk, mate, d_transf).0;
@@ -353,7 +368,7 @@ impl Separator {
             }
         }
         let items_to_shift = items.iter()
-            .filter(|_| !self.config.symmetric)
+            .filter(|(_, pi)| !self.config.symmetric && !self.ct.pinned(pi))
             .filter(|(_, pi)| pi.shape().centroid().0 > split_position)
             .map(|(k, pi)| (k, pi.d_transf()))
             .collect_vec();
@@ -379,7 +394,7 @@ impl Separator {
         }
 
         //rebuild the collision tracker
-        self.ct = CollisionTracker::new(self.prob.layout());
+        self.ct = CollisionTracker::with_pins(self.prob.layout(), self.config.pinned_from);
 
         //rebuild the workers
         self.workers.iter_mut().for_each(|opt| {
@@ -393,5 +408,133 @@ impl Separator {
         });
         debug!("[SEP] changed strip width to {:.3}", new_width);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod pinned {
+    use super::*;
+    use crate::{config::DEFAULT_SPARROW_CONFIG, util::{listener::DummySolListener, terminator::BasicTerminator}};
+    use jagua_rs::{
+        io::{ext_repr::{ExtItem, ExtOrientation, ExtRotation, ExtSPolygon, ExtShape}, import::Importer},
+        probs::spp::io::{ext_repr::{ExtItem as Demand, ExtSPInstance}, import_instance},
+    };
+
+    fn problem(placements: &[(usize, f32)]) -> SPProblem {
+        let items = (0..3).map(|id| Demand {
+            demand: if id == 0 { 2 } else { 1 },
+            base: ExtItem {
+                id,
+                orientation: ExtOrientation {
+                    rotation: ExtRotation::Discrete { angles: vec![0.] },
+                    reflection_axes: vec![],
+                },
+                shape: ExtShape::SimplePolygon(ExtSPolygon(vec![
+                    (0.,0.), (10.,0.), (10.,10.), (0.,10.),
+                ])),
+                min_quality: None,
+            },
+        }).collect();
+        let inst = import_instance(
+            &Importer::new(DEFAULT_SPARROW_CONFIG.cde_config, None, None),
+            &ExtSPInstance { name: "pins".into(), items, strip_height: 14., min_item_separation: 0. },
+        ).unwrap();
+        let mut prob = SPProblem::new(inst).unwrap();
+        prob.change_strip_width(70.).unwrap();
+        for &(item_idx, x) in placements {
+            prob.place_item(SPPlacement { item_idx, d_transf: DTransformation::new(0., (x, 7.)) });
+        }
+        prob
+    }
+
+    fn bits(prob: &SPProblem) -> Vec<[u32; 3]> {
+        prob.layout().placed_items().values().map(|pi| {
+            let dt = pi.d_transf();
+            let (x,y) = dt.translation();
+            [dt.rotation().to_bits(), x.to_bits(), y.to_bits()]
+        }).collect()
+    }
+
+    #[test]
+    fn ordinary_separation() {
+        let mut cfg = DEFAULT_SPARROW_CONFIG.expl_cfg.separator_config;
+        cfg.n_workers = 1;
+        let prob = problem(&[(1,35.), (0,34.), (0,36.), (2,38.)]);
+        let mut sep = Separator::new(prob, Xoshiro256PlusPlus::seed_from_u64(71), cfg);
+        sep.separate(&BasicTerminator::new(), &mut DummySolListener);
+        assert_eq!(cfg.pinned_from, None);
+        assert_eq!(bits(&sep.prob), [
+            [0, 1102884758, 1088235422], [0, 1115729191, 1091193393],
+            [0, 1108344832, 1088421888], [0, 1094120465, 1090605470],
+        ]);
+    }
+
+    fn fixed(prob: SPProblem) -> Separator {
+        let mut cfg = DEFAULT_SPARROW_CONFIG.expl_cfg.separator_config;
+        cfg.n_workers = 1;
+        cfg.pinned_from = Some(1);
+        let rng = Xoshiro256PlusPlus::seed_from_u64(71);
+        cfg.symmetric = true;
+        assert!(Separator::try_new(prob.clone(), rng.clone(), cfg).is_err());
+        cfg.symmetric = false;
+        Separator::try_new(prob, rng, cfg).unwrap()
+    }
+
+    #[test]
+    fn fixed_middle() {
+        let prob = problem(&[(1,35.), (0,34.), (0,36.)]);
+        let obstacle = bits(&prob)[0];
+        let mut sep = fixed(prob);
+        assert!(sep.ct.get_total_loss() > 0.);
+        sep.separate(&BasicTerminator::new(), &mut DummySolListener);
+        assert_eq!(sep.ct.get_total_loss(), 0.);
+        assert_eq!(bits(&sep.prob)[0], obstacle);
+        assert!(sep.prob.layout().is_collision_free());
+    }
+
+    #[test]
+    fn overlapping_and_exterior() {
+        let mut sep = fixed(problem(&[(2,3.), (1,9.)]));
+        assert!(!sep.prob.layout().is_collision_free());
+        assert_eq!(sep.ct.get_total_loss(), 0.);
+        sep.separate(&BasicTerminator::new(), &mut DummySolListener);
+        let mut sep = fixed(problem(&[(2,3.), (0,7.), (1,9.)]));
+        let k = sep.prob.layout().placed_items().keys().collect_vec();
+        let (sol, ct) = (sep.prob.save(), sep.ct.save());
+        sep.ct.update_weights();
+        sep.rollback(&sol, Some(&ct));
+        for i in [0, 2] {
+            assert!(sep.ct.get_pair_loss(k[i], k[1]) > 0.);
+            assert!(sep.ct.get_pair_weight(k[i], k[1]) > 1.);
+            assert_eq!(sep.ct.get_container_weight(k[i]), 1.);
+        }
+        assert_eq!(sep.ct.get_pair_weight(k[0], k[2]), 1.);
+        sep.rollback(&sol, None);
+        sep.separate(&BasicTerminator::new(), &mut DummySolListener);
+        assert_eq!(sep.ct.get_total_loss(), 0.);
+        assert!(!sep.prob.layout().is_collision_free());
+    }
+
+    #[test]
+    fn stops_inside_strike() {
+        struct Stop(std::cell::Cell<usize>);
+        impl Terminator for Stop {
+            fn kill(&self) -> bool {
+                self.0.set(self.0.get() + 1);
+                self.0.get() >= 3
+            }
+            fn new_timeout(&mut self, _: std::time::Duration) {}
+            fn timeout_at(&self) -> Option<Instant> { None }
+        }
+        let mut prob = problem(&[(1,7.), (0,7.)]);
+        prob.change_strip_width(14.).unwrap();
+        let mut sep = fixed(prob);
+        let stop = Stop(std::cell::Cell::new(0));
+        let start = Instant::now();
+        sep.separate(&stop, &mut DummySolListener);
+        assert!(start.elapsed().as_secs_f64() < 1.);
+        assert_eq!(stop.0.get(), 3);
+        assert!(sep.total_evals > 0);
+        assert!(sep.ct.get_total_loss() > 0.);
     }
 }

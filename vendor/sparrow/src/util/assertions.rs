@@ -21,6 +21,12 @@ pub fn tracker_matches_layout(ct: &CollisionTracker, l: &Layout) -> bool {
         assert_eq!(ct.get_pair_loss(pk1, pk1), 0.0);
         for (pk2, pi2) in l.placed_items().iter().filter(|(k, _)| *k != pk1) {
             let stored_loss = ct.get_pair_loss(pk1, pk2);
+            // HPFN: ignore only fixed/fixed pairs and fixed/exterior.
+            if ct.pinned(pi1) && ct.pinned(pi2) {
+                assert_eq!(stored_loss, 0.0);
+                assert_eq!(ct.get_pair_weight(pk1, pk2), 1.0);
+                continue;
+            }
             match collector.iter().any(|(_, he)| he == &BasicHazardEntity::from((pk2, pi2))) {
                 true => {
                     let calc_loss = quantify_collision_poly_poly(pi1.shape(), pi2.shape());
@@ -120,7 +126,10 @@ pub fn tracker_matches_layout(ct: &CollisionTracker, l: &Layout) -> bool {
                 }
             }
         }
-        if collector.contains_entity(&BasicHazardEntity::Exterior) {
+        if ct.pinned(pi1) {
+            assert_eq!(ct.get_container_weight(pk1), 1.0);
+            assert_eq!(ct.get_container_loss(pk1), 0.0);
+        } else if collector.contains_entity(&BasicHazardEntity::Exterior) {
             let stored_loss = ct.get_container_loss(pk1);
             let calc_loss = quantify_collision_poly_container(pi1.shape(), l.container().outer_cd().bbox());
             assert_approx_eq!(f32, stored_loss, calc_loss, ulps = 5);

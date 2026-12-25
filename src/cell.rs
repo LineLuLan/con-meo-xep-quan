@@ -606,6 +606,7 @@ pub fn search_from(
     opts: &Options,
     start: Instant,
 ) -> Result<Outcome, String> {
+    inst.require_rectangle()?;
     let budget = Duration::try_from_secs_f64(opts.secs).map_err(|e| format!("--secs: {e}"))?;
     let end = start.checked_add(budget).ok_or("--secs out of range")?;
     if opts.workers == 0 {

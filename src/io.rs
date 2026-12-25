@@ -2,6 +2,7 @@ pub use crate::types::Rot;
 use crate::{
     Instance, PieceType, Solution,
     geom::{Point, rotate},
+    sheet::Shape,
 };
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
@@ -15,6 +16,8 @@ struct Input<'a> {
     w: f64,
     #[serde(borrow)]
     pieces: Vec<Piece<'a>>,
+    #[serde(default, borrow, deserialize_with = "limit_field")]
+    sheet: Option<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
@@ -75,6 +78,64 @@ impl Piece<'_> {
     }
 }
 
+// Raw fields distinguish omission from an explicit null. Require named
+// JSON objects since serde also accepts positional arrays for structs.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Fabric<'a> {
+    #[serde(default, borrow, deserialize_with = "limit_field")]
+    outline: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    holes: Vec<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Hole<'a> {
+    #[serde(default, borrow, deserialize_with = "limit_field")]
+    vertices: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "limit_field")]
+    center: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "limit_field")]
+    radius: Option<&'a RawValue>,
+}
+
+fn sheet_object<'a, T: Deserialize<'a>>(raw: &'a RawValue, name: &str) -> Result<T, String> {
+    if !raw.get().starts_with('{') {
+        return Err(format!("{name}: expected an object"));
+    }
+    serde_json::from_str(raw.get()).map_err(|e| format!("{name}: {e}"))
+}
+
+fn parse_sheet(inst: Instance, raw: &RawValue) -> Result<Instance, String> {
+    let sheet: Fabric = sheet_object(raw, "sheet")?;
+    let outline = sheet
+        .outline
+        .map(|v| serde_json::from_str(v.get()))
+        .transpose()
+        .map_err(|e| format!("sheet outline: {e}"))?;
+    let mut holes = Vec::new();
+    for (i, raw) in sheet.holes.into_iter().enumerate() {
+        let name = format!("sheet hole {i}");
+        let h: Hole = sheet_object(raw, &name)?;
+        holes.push(match (h.vertices, h.center, h.radius) {
+            (Some(v), None, None) => Shape::Polygon(
+                serde_json::from_str(v.get()).map_err(|e| format!("{name} vertices: {e}"))?,
+            ),
+            (None, Some(c), Some(r)) => Shape::Circle(
+                serde_json::from_str(c.get()).map_err(|e| format!("{name} center: {e}"))?,
+                serde_json::from_str(r.get()).map_err(|e| format!("{name} radius: {e}"))?,
+            ),
+            _ => {
+                return Err(format!(
+                    "{name}: specify either vertices or center and radius"
+                ));
+            }
+        });
+    }
+    inst.with_sheet(outline, holes)
+}
+
 pub fn read_instance(path: impl AsRef<Path>) -> Result<Instance, String> {
     let path = path.as_ref();
     let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -114,7 +175,11 @@ pub fn parse_instance(text: &str) -> Result<Instance, String> {
             rot,
         });
     }
-    Ok(Instance::new(input.l, input.w, 1., types))
+    let inst = Instance::new(input.l, input.w, 1., types);
+    match input.sheet {
+        Some(raw) => parse_sheet(inst, raw),
+        None => Ok(inst),
+    }
 }
 
 /// Only this boundary converts solver poses to submitted coordinates.

@@ -1,4 +1,8 @@
-use crate::geom::area;
+use crate::{
+    Sheet,
+    geom::{Point, area},
+    sheet::Shape,
+};
 use std::f64::consts::TAU;
 
 /// Input limits use degrees. Poses and the fitting tolerance use radians.
@@ -69,6 +73,7 @@ pub struct Instance {
     pub gap: f64,
     types: Vec<PieceType>,
     limited: bool,
+    sheet: Option<Sheet>,
 }
 impl Instance {
     pub fn new(l: f64, w: f64, gap: f64, types: Vec<PieceType>) -> Self {
@@ -79,7 +84,45 @@ impl Instance {
             gap,
             types,
             limited,
+            sheet: None,
         }
+    }
+
+    pub fn sheet(&self) -> Option<&Sheet> {
+        self.sheet.as_ref()
+    }
+
+    /// Build pockets and measure the union against this instance's dimensions.
+    pub fn with_sheet(
+        mut self,
+        outline: Option<Vec<Point>>,
+        holes: Vec<Shape>,
+    ) -> Result<Self, String> {
+        self.sheet = if outline.is_none() && holes.is_empty() {
+            None
+        } else {
+            Some(Sheet::new(self.l, self.w, outline, holes)?)
+        };
+        Ok(self)
+    }
+
+    pub fn usable_area(&self) -> f64 {
+        self.sheet().map_or(self.l * self.w, |s| {
+            // l and w are public: refuse geometry cached for another size.
+            assert_eq!(
+                s.size(),
+                [self.l, self.w],
+                "sheet built for other dimensions"
+            );
+            s.usable_area()
+        })
+    }
+
+    pub fn require_rectangle(&self) -> Result<(), String> {
+        if self.sheet.is_some() {
+            return Err("sheet outline and holes are not supported here yet".into());
+        }
+        Ok(())
     }
 
     // Keep the cached flag in sync by exposing only a shared slice.
@@ -129,7 +172,15 @@ impl Instance {
             .sum()
     }
     pub fn n_max(&self) -> usize {
-        (self.l * self.w / self.set_area()).floor() as usize
+        // The sweep over a sheet can round a few ulps low. The slack keeps this
+        // an upper bound; sweep_rounding_stays_inside_the_slack measures it.
+        let area = self.usable_area();
+        let slack = if self.sheet.is_some() && area > 0. {
+            1e-9 * self.l * self.w
+        } else {
+            0.
+        };
+        ((area + slack) / self.set_area()).floor() as usize
     }
 }
 
