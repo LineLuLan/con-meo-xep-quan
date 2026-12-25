@@ -6,6 +6,7 @@ pub mod geom;
 pub mod io;
 pub mod lattice;
 mod outline;
+mod period;
 pub mod pitch;
 pub mod sheet;
 pub mod shelf;

@@ -59,6 +59,22 @@ impl Cli {
             options.squeeze_secs = preset.squeeze_secs;
             options.double = preset.double;
             options.double_secs = preset.double_secs;
+            if !typed("max_k") {
+                options.max_k = preset.max_k;
+                options.limited_max_k = preset.limited_max_k;
+            }
+            if !typed("period_secs") {
+                options.period_secs = preset.period_secs;
+            }
+            if !typed("period_ends_secs") {
+                options.period_ends_secs = preset.period_ends_secs;
+            }
+            if !typed("period_cell_budget") {
+                options.period_cell_budget = preset.period_cell_budget;
+            }
+            if !typed("period_double") {
+                options.period_double = preset.period_double;
+            }
             if !typed("keep_going") {
                 options.keep_going = preset.keep_going;
             }
@@ -1149,6 +1165,33 @@ mod tests {
             };
             let settings = |o: Options| (o.symmetric_cells, o.tile_keep, o.squeeze_starts);
             assert_eq!(settings(parse(&[])), settings(Options::default()));
+            for secs in ["45", "110", "290"] {
+                let expected = Options::timed(secs.parse().unwrap()).unwrap();
+                let actual = parse(&["--time", secs]);
+                assert_eq!(
+                    format!("{actual:?}"),
+                    format!("{expected:?}"),
+                    "{action} {secs}"
+                );
+                let explicit = parse(&[
+                    "--time",
+                    secs,
+                    "--max-k",
+                    "3",
+                    "--period-secs",
+                    "0",
+                    "--period-ends-secs",
+                    "7",
+                    "--period-cell-budget",
+                    "11",
+                    "--period-double",
+                    "1",
+                ]);
+                assert_eq!((explicit.max_k, explicit.limited_max_k), (3, None));
+                assert_eq!((explicit.period_secs, explicit.period_ends_secs), (0., 7.));
+                assert_eq!(explicit.period_cell_budget, Some(11.));
+                assert_eq!(explicit.period_double, 1);
+            }
             for secs in ["45", "110", "219.99"] {
                 assert_eq!(settings(parse(&["--time", secs])), (Auto, 1, 1));
             }

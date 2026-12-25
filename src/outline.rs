@@ -25,6 +25,42 @@ use std::{
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn period_runs_inside_outline_and_hole_bases() {
+        use crate::validate::{Mode, validate};
+        for sheet in [
+            r#""outline":[[0,0],[2085,0],[2085,40.1],[10,40.1],[0,30]]"#,
+            r#""holes":[{"vertices":[[1,1],[3,1],[3,3],[1,3]]}]"#,
+        ] {
+            let inst = crate::io::parse_instance(&format!(
+                r#"{{
+                "L":2085,"W":40.1,"pieces":[{{"id":"p","quantity":1,
+                "vertices":[[0,0],[250,0],[290,40],[40,40]]}}],
+                "sheet":{{{sheet}}}
+            }}"#
+            ))
+            .unwrap();
+            let opts = Options {
+                deadline: 9.,
+                max_k: 1,
+                pitch: false,
+                cell_secs: 0.1,
+                threads: 2,
+                lane_workers: 1,
+                period_secs: 0.7,
+                period_ends_secs: 0.3,
+                squeeze_secs: 8.,
+                ..Default::default()
+            };
+            BASE_PERIOD.set(false);
+            let out = crate::solve::solve(&inst, &opts).unwrap();
+            assert!(BASE_PERIOD.get());
+            let r = validate(&inst, &crate::io::emit(&inst, &out.solution), Mode::Strict).unwrap();
+            assert!(out.final_n > 0);
+            assert_eq!((r.ne, r.n_valid), (0, out.final_n));
+        }
+    }
+
     fn split() -> (Instance, Vec<Placement>) {
         let inst = crate::io::parse_instance(
             r#"{
@@ -553,6 +589,11 @@ fn free_rectangle(inst: &Instance, end: Instant) -> Option<Bounds> {
     best.filter(|b| b.size()[1] < inst.w && area >= 0.5 * inst.usable_area())
 }
 
+#[cfg(test)]
+thread_local! {
+    static BASE_PERIOD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn bases(
     inst: &Instance,
     opts: &Options,
@@ -620,6 +661,10 @@ fn bases(
             ..opts.clone()
         };
         let base = run_tracked(&rect, &private, now, solve_strip, LiveLanes(live.0.clone()))?;
+        #[cfg(test)]
+        if base.trace.iter().any(|e| e.phase == "period_end") {
+            BASE_PERIOD.set(true);
+        }
         let mut poses = base.solution.placements;
         for p in &mut poses {
             p.tx += b.lo[0];

@@ -6,7 +6,12 @@ use crate::{
 };
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
-use std::{collections::HashSet, fmt::Write, fs, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Write,
+    fs,
+    path::Path,
+};
 
 #[derive(Deserialize)]
 struct Input<'a> {
@@ -44,7 +49,11 @@ impl Piece<'_> {
         // A plain serde struct also accepts a positional array. An untagged
         // struct variant requires the named fields in a JSON object.
         #[derive(Deserialize)]
-        #[serde(untagged, expecting = "a rotation object with numeric min and max")]
+        #[serde(
+            untagged,
+            deny_unknown_fields,
+            expecting = "a rotation object with only numeric min and max"
+        )]
         enum Rotation {
             Range { min: f64, max: f64 },
         }
@@ -142,8 +151,68 @@ pub fn read_instance(path: impl AsRef<Path>) -> Result<Instance, String> {
     parse_instance(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// Names of the fields that the reader skips, at the top level and in pieces.
+/// Raw values stay unread. A positional array has no names to report.
+pub fn unknown_fields(text: &str) -> Vec<String> {
+    type Fields<'a> = HashMap<String, &'a RawValue>;
+    let top: Fields = serde_json::from_str(text).unwrap_or_default();
+    let pieces: Vec<&RawValue> = top
+        .get("pieces")
+        .and_then(|raw| serde_json::from_str(raw.get()).ok())
+        .unwrap_or_default();
+    let mut names: Vec<_> = pieces
+        .iter()
+        .filter_map(|raw| serde_json::from_str::<Fields>(raw.get()).ok())
+        .flat_map(HashMap::into_keys)
+        .filter(|n| {
+            !["id", "quantity", "vertices", "radius", "rotation", "angles"].contains(&n.as_str())
+        })
+        .collect();
+    names
+        .extend((top.into_keys()).filter(|n| !["L", "W", "pieces", "sheet"].contains(&n.as_str())));
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// A rotation limit under another name would be skipped and the layout would
+/// break the rules. Refuse the plain cases and name every other skipped field.
+fn check_unknown_fields(text: &str) -> Result<(), String> {
+    if !text.trim_start().starts_with('{') {
+        return Err("input JSON: expected an object".into());
+    }
+    let names = unknown_fields(text);
+    let turns = |name: &&String| {
+        let mut name = name.to_lowercase();
+        for shape in ["rectangle", "triangle", "quadrangle"] {
+            name = name.replace(shape, "");
+        }
+        name.starts_with("rot")
+            || ["rotat", "angle", "theta", "orient", "grain", "direction"]
+                .iter()
+                .any(|word| name.contains(word))
+    };
+    if let Some(name) = names.iter().find(turns) {
+        return Err(format!(
+            "unknown rotation field {name:?}: give each piece \"rotation\" (min, max) or \"angles\" (list)"
+        ));
+    }
+    if !names.is_empty() {
+        eprintln!(
+            "warning: input fields without effect: {}",
+            names
+                .iter()
+                .map(|n| format!("{n:?}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    Ok(())
+}
+
 pub fn parse_instance(text: &str) -> Result<Instance, String> {
     let input: Input = serde_json::from_str(text).map_err(|e| format!("input JSON: {e}"))?;
+    check_unknown_fields(text)?;
     let positive = |x: f64| x.is_finite() && x > 0.;
     if !positive(input.l) || !positive(input.w) || input.pieces.is_empty() {
         return Err("expected positive dimensions and at least one piece type".into());

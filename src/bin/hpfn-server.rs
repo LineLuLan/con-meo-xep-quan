@@ -375,7 +375,7 @@ mod tests {
         assert_eq!(opts.cell_budget, Some(15.));
         assert_eq!(opts.double, 1);
         assert_eq!(opts.double_secs, 5.);
-        assert_eq!(opts.squeeze_secs, 10.);
+        assert_eq!(opts.squeeze_secs, 8.);
     }
 
     #[test]

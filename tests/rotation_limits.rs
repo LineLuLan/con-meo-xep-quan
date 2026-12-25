@@ -234,3 +234,62 @@ fn constrained_training_layouts() {
         }
     }
 }
+
+#[test]
+fn limits_under_another_name_are_refused() {
+    let parse = |top: &str, piece: &str| {
+        hpfn::io::parse_instance(&format!(
+            r#"{{"L":100,"W":50{top},"pieces":[{{"id":"a","quantity":1,"vertices":[[0,0],[9,0],[0,9]]{piece}}}]}}"#
+        ))
+    };
+    for ok in [
+        "",
+        r#","rotation":{"min":0,"max":5}"#,
+        r#","angles":[0]"#,
+        r#","name":"x""#,
+    ] {
+        parse("", ok).unwrap();
+    }
+    for name in [
+        "rectangle",
+        "triangle_count",
+        "protocol_version",
+        "area",
+        "saturn",
+    ] {
+        let field = format!(r#","{name}":1"#);
+        parse(&field, &field).unwrap();
+    }
+    parse(r#","metadata":1e999"#, r#","note":1e999"#).unwrap();
+    for name in [
+        "allowed_rotations",
+        "allowedrotation",
+        "Angle",
+        "maxAngle",
+        "grainline",
+        "orientations",
+        "theta_min",
+        "ROTATION",
+        "MAX_ANGLE",
+        "ANGLES",
+        "pieceTHETA",
+        "maxCWAngle",
+    ] {
+        let field = format!(r#","{name}":[0,180]"#);
+        assert!(parse("", &field).unwrap_err().contains(name));
+        assert!(parse(&field, "").unwrap_err().contains(name));
+    }
+    assert!(parse(r#","rotation":180"#, "").is_err());
+    for extra in [r#""step":90"#, r#""allowed_rotations":[0]"#] {
+        let limit = format!(r#","rotation":{{"min":0,"max":360,{extra}}}"#);
+        assert!(parse("", &limit).is_err());
+    }
+    assert!(hpfn::io::parse_instance(r#"[100,50,[["b",1,null,2]]]"#).is_err());
+    // A positional piece does not hide the names of the others, and every
+    // skipped field can be reported.
+    let mixed = r#"{"L":100,"W":50,"tilt":1,"pieces":[["b",1,null,2],
+        {"id":"a","quantity":1,"radius":3,"swing":[0]}]}"#;
+    hpfn::io::parse_instance(mixed).unwrap();
+    assert_eq!(hpfn::io::unknown_fields(mixed), ["swing", "tilt"]);
+    assert!(hpfn::io::parse_instance(&mixed.replace("swing", "allowed_rotations")).is_err());
+}

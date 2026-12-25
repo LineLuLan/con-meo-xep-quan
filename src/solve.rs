@@ -6,7 +6,7 @@ use crate::{
     engine::{Angles, StripJob, StripResult, parse_angles, solve_strip, sparrow_overrides},
     geom::{Bounds, rotate},
     io::emit,
-    pitch, shelf,
+    period, pitch, shelf,
     squeeze::{SqueezeOptions, SqueezeResult},
     validate::{Mode, repair, validate},
     weave, wrap,
@@ -143,6 +143,18 @@ pub struct Options {
     #[arg(long, value_name = "auto|N", default_value_t = Options::default().symmetric_cells,
           value_parser = parse_symmetric_cells)]
     pub symmetric_cells: SymmetricCells,
+    /// Seconds to search for a repeating cell. Zero skips the stage.
+    #[arg(long, value_name = "S", default_value_t = Options::default().period_secs)]
+    pub period_secs: f64,
+    /// Seconds shared by both ends of the repeating strip.
+    #[arg(long, value_name = "S", default_value_t = Options::default().period_ends_secs)]
+    pub period_ends_secs: f64,
+    /// Tile budget for instances eligible for the enabled repeating-cell search.
+    #[arg(long, value_name = "S")]
+    pub period_cell_budget: Option<f64>,
+    /// Doubling levels to use with --period-cell-budget (0 to 4).
+    #[arg(long, value_name = "N", default_value_t = Options::default().period_double)]
+    pub period_double: usize,
     /// Seconds for symmetric wrap patterns and full sheets. Zero skips this stage.
     #[arg(long, value_name = "S", default_value_t = Options::default().weave_secs)]
     pub weave_secs: f64,
@@ -167,6 +179,10 @@ pub struct Options {
     pub seed_angles: Option<Angles>,
     #[arg(long, default_value_t = Options::default().max_k)]
     pub max_k: usize,
+    /// Block sizes for the fallback without half-turns. Presets set it; an
+    /// explicit `--max-k` clears it.
+    #[arg(skip)]
+    pub limited_max_k: Option<usize>,
     #[arg(long, default_value_t = Options::default().double)]
     pub double: usize,
     #[arg(long, default_value_t = Options::default().double_secs)]
@@ -234,6 +250,10 @@ impl Default for Options {
             cell_budget: None,
             cell_seeds: 1,
             symmetric_cells: SymmetricCells::Fixed(0),
+            period_secs: 0.,
+            period_ends_secs: 12.,
+            period_cell_budget: None,
+            period_double: 0,
             weave_secs: 0.,
             weave_share: 0.5,
             tile_keep: 1,
@@ -242,6 +262,7 @@ impl Default for Options {
             range_step_deg: StripJob::default().range_step_deg,
             seed_angles: None,
             max_k: 4,
+            limited_max_k: None,
             double: 0,
             double_secs: 10.,
             shrink: false,
@@ -263,34 +284,16 @@ impl Default for Options {
     }
 }
 
-/// Tile search budget for `Options::contest()`. A build with Sparrow SIMD and
-/// AVX2 (`--features simd`, `-C target-cpu=x86-64-v3`) searches about 2x faster,
-/// so 35 s gave the same 459 sets as 70 s on the 25-file bench (2026-12-17).
-/// 50 s then beat 35 s with squeeze 30 s on three paired 40-file screens
-/// (2026-12-22, gpu01): +4 at 16 threads, +3 and +3 at 12 threads on two
-/// disjoint file sets; 10 wins, 0 losses, slowest file 108.5 s.
-/// Any other build keeps 70 s: a plain build at 35 s lost 6 sets.
-pub const CONTEST_CELL_BUDGET: f64 = if cfg!(all(feature = "simd", target_feature = "avx2")) {
-    50.
-} else {
-    70.
-};
-
-/// Squeeze budget for `Options::contest()`. On 160 sampled train files
-/// (2026-12-18) 30 s after the 35 s tile search gave +39 sets, no file lower,
-/// and every win came within 17 s. The 70 s preset ends near 93 s, so it gets
-/// 12 s to stay inside the 110 s deadline.
-pub const CONTEST_SQUEEZE_SECS: f64 = if cfg!(all(feature = "simd", target_feature = "avx2")) {
-    30.
-} else {
-    12.
-};
+/// Ordinary tile and squeeze budgets on every build. On 2026-12-25 the
+/// 86/10 split gave 553 sets on 28 files against 543 for 50/30.
+pub const CONTEST_CELL_BUDGET: f64 = 86.;
+pub const CONTEST_SQUEEZE_SECS: f64 = 10.;
 
 pub const QUICK_DEADLINE: f64 = 45.;
 const QUICK_CELL_BUDGET: f64 = 15.;
 const QUICK_DOUBLE: usize = 1;
 const QUICK_DOUBLE_SECS: f64 = 5.;
-const QUICK_SQUEEZE_SECS: f64 = 10.;
+const QUICK_SQUEEZE_SECS: f64 = 8.;
 pub const SLOW_DEADLINE: f64 = 290.;
 const ROUND_MIN_SECS: u64 = 12;
 
@@ -303,12 +306,9 @@ struct CellJob<'a> {
 }
 
 impl Options {
-    /// Scale the quick preset and blend it into contest. Above the contest deadline,
-    /// scale the tile and squeeze budgets with the time, then use what is left on rounds.
-    /// At 290 s a first pass near this split gave 815 sets on 40 files against 814 for
-    /// rounds at the contest split and 809 for contest (2026-12-23, 12 threads).
-    /// From twice the contest deadline, one long tile search takes all but 70 s: at 290 s
-    /// it gave 385 sets on 15 files against 383 (2026-12-25, 12 threads).
+    /// Scale quick below 45 s and blend into contest. Above 110 s, blend
+    /// repeating-cell budgets up to slow and scale the ordinary fallback.
+    /// From 220 s the fallback reserves 70 s after tiling.
     pub fn timed(secs: f64) -> Result<Self, String> {
         if !(10.0..=300.0).contains(&secs) {
             return Err("seconds must be finite and in 10..=300".into());
@@ -327,14 +327,25 @@ impl Options {
             opts.cell_budget = Some(blend(QUICK_CELL_BUDGET, CONTEST_CELL_BUDGET));
             opts.double_secs = blend(QUICK_DOUBLE_SECS, opts.double_secs);
             opts.squeeze_secs = blend(QUICK_SQUEEZE_SECS, opts.squeeze_secs);
+            opts.period_cell_budget = opts.period_cell_budget.map(|s| blend(9., s));
+            opts.period_secs = blend(18., opts.period_secs);
+            opts.period_ends_secs = blend(6., opts.period_ends_secs);
             if secs < 78. {
                 opts.double = QUICK_DOUBLE;
             }
         } else {
+            let fraction =
+                (secs.min(SLOW_DEADLINE) - opts.deadline) / (SLOW_DEADLINE - opts.deadline);
+            let blend = |contest: f64, slow: f64| contest + (slow - contest) * fraction;
+            opts.period_cell_budget = opts.period_cell_budget.map(|s| blend(s, 60.));
+            opts.period_secs = blend(opts.period_secs, 160.);
+            opts.period_ends_secs = blend(opts.period_ends_secs, 20.);
             let scale = secs / opts.deadline;
             opts.cell_budget = Some(CONTEST_CELL_BUDGET * scale);
             opts.squeeze_secs *= scale;
             if secs >= 2. * opts.deadline {
+                opts.max_k = 4;
+                opts.period_double = 2;
                 opts.cell_budget = Some(secs - 70.);
                 opts.squeeze_secs = 40.;
                 opts.tile_keep = 3;
@@ -346,18 +357,50 @@ impl Options {
         Ok(opts)
     }
 
-    /// Contest configuration chosen on 2026-12-15 from bench g2
-    /// (`results/g2_t16_l7_c70.csv`); the budgets depend on the build.
+    /// On 2026-12-25 repeating cells gave 699 sets on 33 files against
+    /// 689 with the best ordinary split. Recheck on the contest cluster.
     pub fn contest() -> Self {
         Self {
             deadline: 110.,
+            max_k: 2,
             double: 2,
+            double_secs: QUICK_DOUBLE_SECS,
+            limited_max_k: Some(4),
+            period_cell_budget: Some(20.),
+            period_secs: 64.,
+            period_ends_secs: 12.,
+            period_double: 0,
             race_secs: Some(0.),
             cell_budget: Some(CONTEST_CELL_BUDGET),
             symmetric_cells: SymmetricCells::Auto,
             squeeze_secs: CONTEST_SQUEEZE_SECS,
             ..Self::default()
         }
+    }
+
+    // Decide once before scheduling tile waves, including later rounds.
+    fn period_schedule(&self, inst: &Instance) -> std::borrow::Cow<'_, Self> {
+        let mut schedule = std::borrow::Cow::Borrowed(self);
+        if self.period_secs > 0. && period::serves(inst) {
+            if let Some(seconds) = self.period_cell_budget {
+                let local = schedule.to_mut();
+                local.cell_budget = Some(seconds);
+                local.double = self.period_double;
+            }
+            return schedule;
+        }
+        if self.period_secs > 0. {
+            schedule.to_mut().period_secs = 0.;
+        }
+        // The presets search two block sizes since symmetric blocks fill the
+        // other lanes. Without half-turns those are off: four sizes then gave
+        // 143 sets on 8 files against 139 (+-3 degrees, 2026-12-25).
+        if let Some(max_k) = self.limited_max_k
+            && !crate::engine::allows_half_turns(inst, &self.cell_angles, self.range_step_deg)
+        {
+            schedule.to_mut().max_k = max_k;
+        }
+        schedule
     }
 
     pub(crate) fn publish(&self, phase: &'static str, best_n: usize) {
@@ -536,6 +579,11 @@ pub(crate) fn checked(inst: &Instance, mut sol: Solution) -> Result<(usize, Solu
         return Err(format!("strict validation failed: {:?}", report.violations));
     }
     Ok((report.n_valid, sol))
+}
+
+/// A repeating strip wins only with all `m` sets strictly valid.
+fn period_winner(inst: &Instance, sol: Solution, m: usize) -> Option<(usize, Solution)> {
+    checked(inst, sol).ok().filter(|hit| hit.0 == m)
 }
 
 impl BestStore {
@@ -1373,6 +1421,8 @@ fn round_sizes(
     Vec::new()
 }
 
+const PERIOD_CERT: Duration = Duration::from_secs(2);
+
 fn weave_target(l: f64, period: f64, n: usize, limit: usize, max: f64) -> Option<usize> {
     let pitch = period / 2.;
     let target = (((l - 60.) / pitch).floor() as usize).clamp(n + 1, limit);
@@ -1659,17 +1709,17 @@ impl Search<'_> {
 
     // Opt-in experiment pending benchmarks. Keep every improvement for the
     // tilers, but only the latest winner can seed the next level.
-    fn double_cells(&self, cells: &mut Cells) -> Result<(), String> {
-        self.double_round(cells, 0)
+    fn double_cells(&self, cells: &mut Cells, levels: usize) -> Result<(), String> {
+        self.double_round(cells, 0, levels)
     }
 
-    fn double_round(&self, cells: &mut Cells, round: u64) -> Result<(), String> {
+    fn double_round(&self, cells: &mut Cells, round: u64, levels: usize) -> Result<(), String> {
         let original = cells.weights.len();
         let Some(mut src) = double_source(&cells.weights) else {
             return Ok(());
         };
         let secs = self.opts.double_secs;
-        for level in 1..=self.opts.double {
+        for level in 1..=levels {
             let Some(k) = cells.weights[src].1.checked_mul(2) else {
                 break;
             };
@@ -1758,7 +1808,21 @@ impl Search<'_> {
         Ok(())
     }
 
+    /// With the period stage on, a tile search that ends early leaves the rest of
+    /// its own budget to doubling. File 000575 at 0/180 degrees ended after 2 of
+    /// 20 s and two levels gave 28 sets instead of 26 (2026-12-25).
+    fn double_levels(&self, spent: Duration) -> usize {
+        let opts = self.opts;
+        match opts.period_cell_budget {
+            Some(budget) if opts.period_secs > 0. && opts.double == 0 && opts.double_secs > 0. => {
+                (((budget - spent.as_secs_f64()) / opts.double_secs).max(0.) as usize).min(2)
+            }
+            _ => opts.double,
+        }
+    }
+
     fn cells(&mut self) -> Result<Option<(usize, Solution)>, String> {
+        let start = Instant::now();
         let mut cells = Cells::default();
         let max_k = self.opts.max_k;
         let n_max = self.inst.n_max();
@@ -1833,8 +1897,9 @@ impl Search<'_> {
                 Ok(())
             },
         )?;
-        if self.opts.double > 0 {
-            self.double_cells(&mut cells)?;
+        let levels = self.double_levels(start.elapsed());
+        if levels > 0 {
+            self.double_cells(&mut cells, levels)?;
         }
         if self.opts.keep_going {
             return self.evaluate_pool(&cells);
@@ -1970,7 +2035,7 @@ impl Search<'_> {
             if changed && !self.stopped() {
                 failed = None;
                 if self.opts.double > 0 {
-                    self.double_round(&mut pool, round)?;
+                    self.double_round(&mut pool, round, self.opts.double)?;
                 }
                 if let Some(candidate) = self.evaluate_pool(&pool)? {
                     best.offer("cells", candidate);
@@ -2405,6 +2470,130 @@ impl Search<'_> {
         Ok(())
     }
 
+    // Opt-in until host measurements establish the yield. Only complete
+    // checked strips can win, and near misses stay private until certification.
+    fn period_budget(
+        &self,
+        n: usize,
+        limit: usize,
+        start: Instant,
+    ) -> Result<period::PeriodOptions, &'static str> {
+        let opts = self.opts;
+        if opts.period_secs == 0. {
+            return Err("disabled");
+        }
+        if opts.strategy == Strategy::A {
+            return Err("strategy-a");
+        }
+        if self.stopped() {
+            return Err("stopped");
+        }
+        if n >= limit {
+            return Err("limit");
+        }
+        let left = self.stop.saturating_duration_since(start).as_secs_f64();
+        let usable = (left - opts.squeeze_secs - PERIOD_CERT.as_secs_f64()).max(0.);
+        let (cell, ends) = (opts.period_secs, opts.period_ends_secs);
+        // Normalize first so even two finite budgets whose sum overflows scale together.
+        let (cell_s, cap_s) = if cell + ends > usable {
+            let max = cell.max(ends);
+            let unit = usable / (cell / max + ends / max);
+            (unit * (cell / max), unit * (ends / max))
+        } else {
+            (cell, ends)
+        };
+        if cell_s < cell.min(3.) {
+            return Err("no-time");
+        }
+        Ok(period::PeriodOptions::new(opts.threads, cell_s, cap_s))
+    }
+
+    fn period(&mut self, best: &BestStore) {
+        let start = Instant::now();
+        let n = best.0.lock().unwrap().n;
+        let limit = self.inst.n_max().min(PLAN_CAP);
+        let debug = std::env::var_os("HPFN_DEBUG").is_some();
+        let budget = match self.period_budget(n, limit, start) {
+            Ok(budget) => budget,
+            Err(reason) => {
+                if debug {
+                    eprintln!("hpfn-debug: period skip reason={reason}");
+                }
+                return;
+            }
+        };
+        self.opts.publish("period", n);
+        let end = start + Duration::from_secs_f64(budget.cell_s + budget.cap_s);
+        let deadline = (end + PERIOD_CERT).min(self.stop);
+        let inst = self.inst.clone();
+        let cancel = self.cancel.clone();
+        let max_length = inst.l * (1. + self.opts.squeeze_max);
+        // The worker has no store reference. Late certification cannot replace
+        // the incumbent or leave partial starts for squeeze.
+        let result = before(deadline, &self.live_lanes, move || {
+            let clock = period::Clock {
+                end,
+                cancel: &cancel,
+            };
+            let repeat = period::find(&inst, &budget, StripJob::default().seed, clock)?;
+            let expired = || cancel.load(Ordering::Acquire) || Instant::now() >= deadline;
+            let fit = repeat.count(inst.l, limit);
+            let mut winner = None;
+            for m in (n + 1..=fit).rev() {
+                if expired() {
+                    return None;
+                }
+                if repeat.length(m) <= inst.l
+                    && let Some((_, sol)) = repeat.solution(&inst, m)
+                    && let Some(hit) = period_winner(&inst, sol, m)
+                {
+                    winner = Some(hit);
+                    break;
+                }
+            }
+            let after = winner.as_ref().map_or(n, |w| w.0);
+            let mut extras = Vec::new();
+            for m in fit + 1..=(fit + 2).min(limit) {
+                if expired() {
+                    return None;
+                }
+                let length = repeat.length(m);
+                if m > after
+                    && length > inst.l
+                    && length <= max_length
+                    && let Some(strip) = repeat.solution(&inst, m)
+                {
+                    extras.push((m, strip));
+                }
+            }
+            Some((repeat.period(), repeat.extra(), fit, winner, extras))
+        });
+        let mut stats = None;
+        match result {
+            None => self.cancel.store(true, Ordering::Release),
+            Some(Some((period, ends, fit, winner, extras))) if !self.stopped() => {
+                stats = Some((period, ends, fit, extras.len()));
+                if let Some(hit) = winner {
+                    best.offer("period", hit);
+                }
+                for (target, strip) in extras {
+                    self.extra_starts.entry(target).or_default().push(strip);
+                }
+            }
+            _ => {}
+        }
+        best.mark("period_end");
+        if debug {
+            let (period, [left, right], fit, extra) =
+                stats.unwrap_or((f64::NAN, [f64::NAN; 2], 0, 0));
+            let after = best.0.lock().unwrap().n;
+            eprintln!(
+                "hpfn-debug: period period_mm={period:.3} ends=[{left:.3},{right:.3}] fit={fit} n_before={n} n_after={after} extra={extra} secs={:.3}",
+                start.elapsed().as_secs_f64()
+            );
+        }
+    }
+
     fn weave_skip(&self, n: usize, limit: usize) -> Option<&'static str> {
         if self.opts.weave_secs == 0. {
             Some("disabled")
@@ -2453,7 +2642,9 @@ impl Search<'_> {
             self.cancel.store(true, Ordering::Release);
             return;
         };
-        self.extra_starts = result.extras;
+        for (target, starts) in result.extras {
+            self.extra_starts.entry(target).or_default().extend(starts);
+        }
         if let Some(hit) = result.winner {
             best.offer("weave", hit);
         }
@@ -2660,7 +2851,7 @@ impl Search<'_> {
     }
 
     fn squeeze_debug_extra(&self, count: usize) -> String {
-        if self.opts.weave_secs > 0. {
+        if self.opts.weave_secs > 0. || self.opts.period_secs > 0. {
             format!(" extra={count}")
         } else {
             String::new()
@@ -2969,8 +3160,13 @@ pub(crate) fn run_tracked(
     if !(1..=8).contains(&opts.max_k) {
         return Err("max-k must be in 1..=8".into());
     }
-    if opts.double > 4 {
-        return Err("double must be in 0..=4".into());
+    for (name, levels) in [
+        ("double", opts.double),
+        ("period-double", opts.period_double),
+    ] {
+        if levels > 4 {
+            return Err(format!("{name} must be in 0..=4"));
+        }
     }
     if opts.threads == 0 || opts.lane_workers == 0 {
         return Err("threads and lane workers must be positive".into());
@@ -3010,6 +3206,18 @@ pub(crate) fn run_tracked(
     }
     if !opts.stall_secs.is_finite() || opts.stall_secs < 0. {
         return Err("stall-secs must be finite and nonnegative".into());
+    }
+    if !opts.period_secs.is_finite() || opts.period_secs < 0. {
+        return Err("period-secs must be finite and nonnegative".into());
+    }
+    if !opts.period_ends_secs.is_finite() || opts.period_ends_secs <= 0. {
+        return Err("period-ends-secs must be finite and positive".into());
+    }
+    if opts
+        .period_cell_budget
+        .is_some_and(|secs| !secs.is_finite() || secs <= 0.)
+    {
+        return Err("period-cell-budget must be finite and positive".into());
     }
     if !opts.weave_secs.is_finite() || opts.weave_secs < 0. {
         return Err("weave-secs must be finite and nonnegative".into());
@@ -3058,6 +3266,9 @@ pub(crate) fn run_tracked(
         return crate::outline::solve(inst, opts, start, budget, live_lanes);
     }
     let (stop, drain_until) = cutoffs(start, budget)?;
+    let schedule = opts.period_schedule(inst);
+    let cannot_serve = opts.period_secs > 0. && schedule.period_secs == 0.;
+    let opts = &*schedule;
     let cancel = Arc::new(AtomicBool::new(false));
     let attempt = Arc::new(Mutex::new(cancel.clone()));
     let mut search = Search {
@@ -3100,6 +3311,13 @@ pub(crate) fn run_tracked(
         }
         best.mark("cells_end");
     }
+    if cannot_serve {
+        if std::env::var_os("HPFN_DEBUG").is_some() {
+            eprintln!("hpfn-debug: period skip reason=cannot-serve");
+        }
+    } else if opts.period_secs > 0. || std::env::var_os("HPFN_DEBUG").is_some() {
+        search.period(&best);
+    }
     if opts.weave_secs > 0. {
         search.weave(&best);
     }
@@ -3136,7 +3354,7 @@ pub(crate) fn run_tracked(
     {
         #[cfg(test)]
         if opts.strategy == Strategy::Ab
-            && (opts.double > 0 || opts.weave_secs > 0.)
+            && (opts.double > 0 || opts.weave_secs > 0. || opts.period_secs > 0.)
             && !search.stopped()
         {
             // `before()` workers are counted too and may still be exiting after
@@ -3197,42 +3415,21 @@ mod tests {
         let contest = Options::contest();
         assert!(!contest.keep_going && !Options::default().keep_going);
         assert_eq!(contest.patience, None);
-        let cells = CONTEST_CELL_BUDGET;
-        let squeeze = CONTEST_SQUEEZE_SECS;
-        for (secs, budget, levels, double, sq, repeat) in [
-            (10., 15. * 10. / 45., 1, 50. / 45., 100. / 45., false),
-            (45., 15., 1, 5., 10., false),
-            (
-                77.5,
-                (15. + cells) / 2.,
-                1,
-                7.5,
-                (10. + squeeze) / 2.,
-                false,
-            ),
-            (
-                78.,
-                15. + (cells - 15.) * 33. / 65.,
-                2,
-                5. + 165. / 65.,
-                10. + (squeeze - 10.) * 33. / 65.,
-                false,
-            ),
-            (110., cells, 2, 10., squeeze, false),
-            (
-                125.,
-                cells * 125. / 110.,
-                2,
-                10.,
-                squeeze * 125. / 110.,
-                true,
-            ),
-            (220., 150., 2, 10., 40., true),
-            (290., 220., 2, 10., 40., true),
-            (300., 230., 2, 10., 40., true),
+        for (secs, budget, levels, double, sq, max_k, repeat) in [
+            (10., 3.3333333333, 1, 1.1111111111, 1.7777777778, 2, false),
+            (22.5, 7.5, 1, 2.5, 4., 2, false),
+            (45., 15., 1, 5., 8., 2, false),
+            (77.5, 50.5, 1, 5., 9., 2, false),
+            (78., 51.0461538462, 2, 5., 9.0153846154, 2, false),
+            (110., 86., 2, 5., 10., 2, false),
+            (125., 97.7272727273, 2, 5., 11.3636363636, 2, true),
+            (220., 150., 2, 5., 40., 4, true),
+            (290., 220., 2, 5., 40., 4, true),
+            (300., 230., 2, 5., 40., 4, true),
         ] {
             let o = Options::timed(secs).unwrap();
             assert_eq!(o.symmetric_cells, SymmetricCells::Auto);
+            assert_eq!(o.max_k, max_k);
             assert_eq!((o.deadline, o.double, o.keep_going), (secs, levels, repeat));
             assert!((o.cell_budget.unwrap() - budget).abs() < 1e-9);
             assert!((o.double_secs - double).abs() < 1e-9);
@@ -3269,8 +3466,7 @@ mod tests {
         assert_eq!(contest.deadline, 110.0);
         assert_eq!(contest.double, 2);
         assert_eq!(contest.race_secs, Some(0.0));
-        let fast = cfg!(all(feature = "simd", target_feature = "avx2"));
-        assert_eq!(contest.cell_budget, Some(if fast { 50.0 } else { 70.0 }));
+        assert_eq!(contest.cell_budget, Some(86.));
 
         assert_eq!(contest.progress.is_some(), defaults.progress.is_some());
         assert_eq!(contest.threads, defaults.threads);
@@ -3283,8 +3479,8 @@ mod tests {
         assert_eq!(contest.cell_seeds, 1);
         assert_eq!(contest.symmetric_cells, SymmetricCells::Auto);
         assert_eq!((contest.tile_keep, contest.squeeze_starts), (1, 1));
-        assert_eq!(contest.max_k, defaults.max_k);
-        assert_eq!(contest.double_secs, defaults.double_secs);
+        assert_eq!(contest.max_k, 2);
+        assert_eq!(contest.double_secs, 5.);
         assert_eq!(contest.shrink, defaults.shrink);
         assert_eq!(contest.shrink_plan, defaults.shrink_plan);
         assert_eq!(contest.shrink_secs, defaults.shrink_secs);
@@ -3295,7 +3491,7 @@ mod tests {
         assert_eq!(defaults.lattice_secs, 0.);
         assert_eq!(contest.lattice_secs, 0.);
         assert_eq!(defaults.squeeze_secs, 0.);
-        assert_eq!(contest.squeeze_secs, if fast { 30.0 } else { 12.0 });
+        assert_eq!(contest.squeeze_secs, 10.);
         assert_eq!(defaults.squeeze_max, 0.02);
         assert_eq!(contest.pitch, defaults.pitch);
         assert_eq!(contest.warm, defaults.warm);
@@ -5152,6 +5348,499 @@ mod tests {
         .unwrap()
     }
 
+    fn period_options() -> Options {
+        Options {
+            strategy: Strategy::B,
+            max_k: 1,
+            pitch: false,
+            cell_secs: 0.15,
+            threads: 2,
+            lane_workers: 1,
+            period_secs: 4.,
+            period_ends_secs: 2.,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn period_beats_boxed_tiles() {
+        for (name, inst) in [
+            ("weave_fixture", weave_fixture()),
+            ("triangle_and_l", period::triangle_and_l()),
+        ] {
+            let out = solve(&inst, &period_options()).unwrap();
+            eprintln!("{name}: {}", format_trace(&out.trace));
+            let at = |phase| out.trace.iter().find(|e| e.phase == phase).unwrap().n;
+            let (before, after) = (at("cells_end"), at("period_end"));
+            assert!(after >= before);
+            assert_eq!(after, out.final_n);
+            if name == "weave_fixture" {
+                assert_eq!((before, after), (7, 8));
+            }
+            if after > before {
+                assert_eq!(at("period"), after);
+            }
+            let report = validate(&inst, &emit(&inst, &out.solution), Mode::Strict).unwrap();
+            assert_eq!((report.ne, report.n_valid), (0, after));
+        }
+    }
+
+    #[test]
+    fn period_winner_refuses_invalid_or_missing_sets() {
+        let inst = rectangles();
+        let good = rotated(3).placements;
+        let win = |placements, m| period_winner(&inst, Solution { placements }, m);
+        assert_eq!(win(good.clone(), 3).unwrap().0, 3);
+        assert!(win(good.clone(), 4).is_none());
+        // The third piece leaves the sheet, lies on the second, or misses the gap.
+        for tx in [44.5, good[1].tx, good[1].tx + 5.9] {
+            let mut bad = good.clone();
+            bad[2].tx = tx;
+            assert!(win(bad, 3).is_none(), "tx {tx}");
+        }
+    }
+
+    #[test]
+    fn period_options_and_presets() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            opts: Options,
+        }
+        let cli = Cli::try_parse_from(["solve", "--period-secs", "4", "--period-ends-secs", "2"])
+            .unwrap();
+        assert_eq!((cli.opts.period_secs, cli.opts.period_ends_secs), (4., 2.));
+        let o = Options::default();
+        assert_eq!((o.period_secs, o.period_ends_secs), (0., 12.));
+        assert_eq!((o.period_cell_budget, o.period_double), (None, 0));
+        for (secs, tiles, cell, ends, levels) in [
+            (22.5, 4.5, 9., 3., 0),
+            (45., 9., 18., 6., 0),
+            (77.5, 14.5, 41., 9., 0),
+            (110., 20., 64., 12., 0),
+            (200., 40., 112., 16., 0),
+            (290., 60., 160., 20., 2),
+            (300., 60., 160., 20., 2),
+        ] {
+            let o = Options::timed(secs).unwrap();
+            assert_eq!((o.period_secs, o.period_ends_secs), (cell, ends));
+            assert_eq!(
+                (o.period_cell_budget, o.period_double),
+                (Some(tiles), levels)
+            );
+        }
+        for (secs, k, levels) in [(219.99, 2, 0), (220., 4, 2)] {
+            let o = Options::timed(secs).unwrap();
+            assert_eq!((o.max_k, o.period_double), (k, levels));
+        }
+        for secs in [45., 110.] {
+            let a = Options::timed(secs - 0.01).unwrap();
+            let b = Options::timed(secs + 0.01).unwrap();
+            assert!((a.period_cell_budget.unwrap() - b.period_cell_budget.unwrap()).abs() < 0.1);
+            assert!((a.period_secs - b.period_secs).abs() < 0.1);
+            assert!((a.period_ends_secs - b.period_ends_secs).abs() < 0.1);
+        }
+        for v in [-1., f64::NAN, f64::INFINITY, 0.] {
+            let mut opts = period_options();
+            if v != 0. {
+                opts.period_secs = v;
+                assert!(
+                    solve(&weave_fixture(), &opts)
+                        .unwrap_err()
+                        .contains("period-secs")
+                );
+            }
+            opts.period_secs = 0.;
+            opts.period_ends_secs = v;
+            assert!(
+                solve(&weave_fixture(), &opts)
+                    .unwrap_err()
+                    .contains("period-ends-secs")
+            );
+        }
+    }
+
+    #[test]
+    fn period_presets_leave_time_for_search() {
+        for secs in [10., 45., 77.5, 110., 150., 220., 290., 300.] {
+            let o = Options::timed(secs).unwrap();
+            let reserved = o.period_cell_budget.unwrap()
+                + o.period_double as f64 * o.double_secs
+                + o.period_ends_secs
+                + o.squeeze_secs
+                + 3.5;
+            if secs == 10. {
+                // With two seconds spent on tiles the scaled search can skip for no-time.
+                let inst = rectangles();
+                let opts = Options {
+                    threads: 2,
+                    lane_workers: 1,
+                    ..o
+                };
+                let mut search = double_search(&inst, &opts, solve_strip);
+                let start = Instant::now();
+                search.stop = cutoffs(start, Duration::from_secs(10)).unwrap().0;
+                assert_eq!(
+                    search
+                        .period_budget(7, inst.n_max(), start + Duration::from_secs(2))
+                        .unwrap_err(),
+                    "no-time"
+                );
+                let out = solve(&inst, &opts).unwrap();
+                assert!(start.elapsed() <= Duration::from_secs(10));
+                assert!(out.b_n > 0 && out.final_n >= out.b_n);
+                let report = validate(&inst, &emit(&inst, &out.solution), Mode::Strict).unwrap();
+                assert_eq!((report.ne, report.n_valid), (0, out.final_n));
+            } else {
+                assert!(reserved + o.period_secs.min(3.) <= secs, "{secs}");
+            }
+        }
+    }
+
+    #[test]
+    fn period_contest_schedule_and_phase_order() {
+        let mut inst = rectangles();
+        let contest = Options::contest();
+        let eligible = contest.period_schedule(&inst);
+        assert_eq!((eligible.cell_budget, eligible.double), (Some(20.), 0));
+        let opts = Options {
+            threads: 2,
+            lane_workers: 1,
+            deadline: 8.,
+            period_cell_budget: Some(0.3),
+            period_secs: 0.5,
+            period_ends_secs: 0.2,
+            squeeze_secs: 0.2,
+            ..Options::contest()
+        };
+        let out = solve(&inst, &opts).unwrap();
+        let markers: Vec<_> = out
+            .trace
+            .iter()
+            .map(|e| e.phase)
+            .filter(|p| *p == "shelf" || p.ends_with("_end"))
+            .collect();
+        assert_eq!(markers, ["shelf", "cells_end", "period_end", "squeeze_end"]);
+
+        inst.set_rotation(0, crate::types::Rot::Range { min: 0., max: 180. });
+        assert!(!period::serves(&inst));
+        let fallback = contest.period_schedule(&inst);
+        assert_eq!((fallback.cell_budget, fallback.double), (Some(86.), 2));
+        assert_eq!(fallback.period_secs, 0.);
+    }
+
+    #[test]
+    fn fallback_searches_larger_blocks_without_half_turns() {
+        use crate::types::Rot;
+        let max_k = |rot: Option<Rot>, opts: Options| {
+            let mut inst = rectangles();
+            if let Some(rot) = rot {
+                inst.set_rotation(0, rot);
+            }
+            opts.period_schedule(&inst).max_k
+        };
+        let narrow = || Some(Rot::Range { min: -3., max: 3. });
+        for secs in [45., 110.] {
+            assert_eq!(max_k(narrow(), Options::timed(secs).unwrap()), 4);
+            assert_eq!(
+                max_k(Some(Rot::List(vec![0.])), Options::timed(secs).unwrap()),
+                4
+            );
+            assert_eq!(max_k(None, Options::timed(secs).unwrap()), 2);
+            let off = Options {
+                period_secs: 0.,
+                ..Options::timed(secs).unwrap()
+            };
+            assert_eq!(max_k(narrow(), off), 4);
+        }
+        // Half-turns keep the symmetric lanes, and other settings stay as given.
+        assert_eq!(
+            max_k(Some(Rot::Range { min: 0., max: 180. }), Options::contest()),
+            2
+        );
+        let plain = Options {
+            max_k: 1,
+            limited_max_k: None,
+            ..Options::contest()
+        };
+        assert_eq!(max_k(narrow(), plain), 1);
+    }
+
+    #[test]
+    fn period_schedule_validates_even_when_off() {
+        let mut opts = Options {
+            threads: 2,
+            ..Default::default()
+        };
+        for v in [0., -1., f64::NAN, f64::INFINITY] {
+            opts.period_cell_budget = Some(v);
+            assert!(
+                solve(&rectangles(), &opts)
+                    .unwrap_err()
+                    .contains("period-cell-budget")
+            );
+        }
+        opts.period_cell_budget = None;
+        opts.period_double = 5;
+        assert!(
+            solve(&rectangles(), &opts)
+                .unwrap_err()
+                .contains("period-double")
+        );
+    }
+
+    #[test]
+    fn period_budget_and_double_follow_eligibility() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            opts: Options,
+        }
+        static JOBS: Mutex<Vec<(u32, f64)>> = Mutex::new(Vec::new());
+        for (enabled, limited, override_budget, ordinary, period, seconds, doubled) in [
+            (true, false, true, "1", "0", 7., false),
+            (true, false, true, "0", "1", 7., true),
+            (true, false, false, "1", "0", 30., true),
+            (true, true, true, "1", "0", 30., true),
+            (false, false, true, "1", "0", 30., true),
+        ] {
+            let mut inst = rectangles();
+            if limited {
+                inst.set_rotation(0, crate::types::Rot::Range { min: 0., max: 180. });
+            }
+            let mut args = vec![
+                "solve",
+                "--cell-budget",
+                "30",
+                "--double",
+                ordinary,
+                "--period-double",
+                period,
+            ];
+            if override_budget {
+                args.extend(["--period-cell-budget", "7"]);
+            }
+            let opts = Options {
+                strategy: Strategy::B,
+                threads: 1,
+                lane_workers: 1,
+                max_k: 1,
+                pitch: false,
+                period_secs: if enabled { 0.15 } else { 0. },
+                period_ends_secs: 0.1,
+                ..Cli::try_parse_from(args).unwrap().opts
+            };
+            let out = run(&inst, &opts, Instant::now(), |_, job| {
+                JOBS.lock()
+                    .unwrap()
+                    .push((job.n_sets, job.explore_secs + job.compress_secs));
+                Ok(rotated(job.n_sets))
+            })
+            .unwrap();
+            let jobs = std::mem::take(&mut *JOBS.lock().unwrap());
+            assert!((jobs[0].1 - seconds).abs() < 1e-4, "{jobs:?}");
+            assert_eq!(jobs.len(), 1 + usize::from(doubled), "{jobs:?}");
+            if doubled {
+                assert_eq!(jobs[1].0, 2);
+            }
+            assert_eq!(
+                out.trace.iter().any(|e| e.phase == "period_end"),
+                enabled && !limited
+            );
+            let report = validate(&inst, &emit(&inst, &out.solution), Mode::Strict).unwrap();
+            assert_eq!((report.ne, report.n_valid), (0, out.final_n));
+        }
+    }
+
+    #[test]
+    fn period_schedule_doubles_only_in_unused_tile_time() {
+        static JOBS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+        static WAIT_MS: AtomicUsize = AtomicUsize::new(0);
+        for (wait, enabled, doubled) in [(0, true, true), (250, true, false), (0, false, false)] {
+            let opts = Options {
+                strategy: Strategy::B,
+                threads: 1,
+                lane_workers: 1,
+                max_k: 1,
+                pitch: false,
+                double: 0,
+                double_secs: 0.2,
+                cell_budget: Some(0.4),
+                period_cell_budget: Some(0.4),
+                period_secs: if enabled { 0.15 } else { 0. },
+                period_ends_secs: 0.1,
+                ..Default::default()
+            };
+            let inst = rectangles();
+            let start = Instant::now();
+            WAIT_MS.store(wait, Ordering::Relaxed);
+            let out = run(&inst, &opts, start, |_, job| {
+                JOBS.lock().unwrap().push(job.n_sets);
+                thread::sleep(Duration::from_millis(WAIT_MS.load(Ordering::Relaxed) as u64));
+                Ok(rotated(job.n_sets))
+            })
+            .unwrap();
+            let jobs = std::mem::take(&mut *JOBS.lock().unwrap());
+            assert_eq!(jobs.len() > 1, doubled, "{jobs:?}");
+            let report = validate(&inst, &emit(&inst, &out.solution), Mode::Strict).unwrap();
+            assert_eq!((report.ne, report.n_valid), (0, out.final_n));
+        }
+    }
+
+    #[test]
+    fn period_skip_reasons_preserve_the_incumbent() {
+        let inst = weave_fixture();
+        for reason in ["disabled", "strategy-a", "stopped", "limit", "no-time"] {
+            let mut opts = period_options();
+            match reason {
+                "disabled" => opts.period_secs = 0.,
+                "strategy-a" => opts.strategy = Strategy::A,
+                "no-time" => opts.squeeze_secs = 58.,
+                _ => {}
+            }
+            let mut search = double_search(&inst, &opts, solve_strip);
+            if reason == "stopped" {
+                search.cancel.store(true, Ordering::Release);
+            }
+            let n = if reason == "limit" { inst.n_max() } else { 6 };
+            let best = BestStore::new(Instant::now(), n, Solution::default());
+            assert_eq!(
+                search
+                    .period_budget(n, inst.n_max(), Instant::now())
+                    .unwrap_err(),
+                reason
+            );
+            search.period(&best);
+            let best = best.0.lock().unwrap();
+            assert_eq!((best.n, best.trace.len()), (n, 1));
+            assert!(search.extra_starts.is_empty());
+            assert_eq!(search.live_lanes.count(), 0);
+        }
+    }
+
+    #[test]
+    fn period_scales_both_budgets_and_reserves_certification_and_squeeze() {
+        let inst = weave_fixture();
+        let mut opts = Options {
+            squeeze_secs: 5.,
+            period_secs: 12.,
+            period_ends_secs: 4.,
+            ..period_options()
+        };
+        let search = double_search(&inst, &opts, solve_strip);
+        let budget = search
+            .period_budget(7, 8, search.stop - Duration::from_secs(15))
+            .unwrap();
+        assert_eq!((budget.cell_s, budget.cap_s), (6., 2.));
+        opts.period_secs = 1.;
+        let search = double_search(&inst, &opts, solve_strip);
+        assert!(
+            search
+                .period_budget(7, 8, search.stop - Duration::from_secs(12))
+                .is_ok()
+        );
+        assert_eq!(
+            search
+                .period_budget(7, 8, search.stop - Duration::from_secs(11))
+                .unwrap_err(),
+            "no-time"
+        );
+    }
+
+    #[test]
+    fn period_deadline_and_cancel() {
+        let inst = weave_fixture();
+        for deadline in [6., 8.] {
+            let opts = Options {
+                deadline,
+                cell_budget: Some(0.3),
+                period_secs: 60.,
+                ..period_options()
+            };
+            let start = Instant::now();
+            let out = solve(&inst, &opts).unwrap();
+            assert!(start.elapsed() <= Duration::from_secs_f64(deadline + 0.25));
+            let ran = out.trace.iter().any(|e| e.phase == "period_end");
+            let incumbent = out.trace.iter().find(|e| e.phase == "cells_end").unwrap().n;
+            assert!(incumbent < inst.n_max());
+            if deadline == 6. {
+                let mut search = double_search(&inst, &opts, solve_strip);
+                let now = Instant::now();
+                search.stop = cutoffs(now, Duration::from_secs(6)).unwrap().0;
+                assert_eq!(
+                    search
+                        .period_budget(incumbent, inst.n_max(), now + Duration::from_millis(300))
+                        .unwrap_err(),
+                    "no-time"
+                );
+                assert!(!ran);
+                assert_eq!(out.final_n, incumbent);
+            } else {
+                assert!(ran);
+                assert!(out.final_n >= incumbent);
+            }
+            let report = validate(&inst, &emit(&inst, &out.solution), Mode::Strict).unwrap();
+            assert_eq!((report.ne, report.n_valid), (0, out.final_n));
+        }
+
+        let progress = Arc::new(Mutex::new(Progress::default()));
+        let opts = Options {
+            progress: Some(progress.clone()),
+            ..period_options()
+        };
+        let mut search = double_search(&inst, &opts, solve_strip);
+        let cancel = search.cancel.clone();
+        let best = BestStore::new(Instant::now(), 7, Solution::default());
+        let start = Instant::now();
+        let trigger = thread::spawn(move || {
+            while progress.lock().unwrap().phase != "period" {
+                assert!(start.elapsed() < Duration::from_secs(1));
+                thread::sleep(Duration::from_millis(1));
+            }
+            thread::sleep(Duration::from_millis(150));
+            cancel.store(true, Ordering::Release);
+        });
+        search.period(&best);
+        trigger.join().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(best.0.lock().unwrap().n, 7);
+        assert!(search.extra_starts.is_empty());
+    }
+
+    #[test]
+    fn period_starts_survive_weave() {
+        let mut inst = weave_fixture();
+        inst.l = 2045.;
+        let opts = Options {
+            period_secs: 1.,
+            period_ends_secs: 0.5,
+            weave_secs: 1.,
+            ..period_options()
+        };
+        let mut search = double_search(&inst, &opts, solve_strip);
+        let best = BestStore::new(Instant::now(), 7, Solution::default());
+        search.period(&best);
+        let initial = &search.extra_starts[&8];
+        assert_eq!(initial.len(), 1);
+        let first = emit(&inst, &initial[0].1);
+        assert!(initial[0].0 > inst.l && initial[0].0 <= inst.l * (1. + opts.squeeze_max));
+        let empty = Options {
+            weave_secs: 1e-9,
+            ..opts.clone()
+        };
+        search.opts = &empty;
+        search.weave(&best);
+        assert_eq!(search.extra_starts[&8].len(), 1);
+        search.opts = &opts;
+        search.weave(&best);
+        let starts = &search.extra_starts[&8];
+        assert_eq!(starts.len(), 2);
+        assert_eq!(emit(&inst, &starts[0].1), first);
+        assert_eq!(starts[1].1.placements.len(), 8);
+    }
+
     #[test]
     fn weave_beats_boxed_tiles_and_is_silent_when_off() {
         use clap::Parser;
@@ -5566,7 +6255,9 @@ mod tests {
             strip.placements[1].tx += (job.seed - 101) as f64;
             Ok(strip)
         });
-        search.double_round(&mut pool, 0).unwrap();
+        search
+            .double_round(&mut pool, 0, search.opts.double)
+            .unwrap();
         // Lanes of one doubling share their source, so only the winner stays.
         assert_eq!(pool.weights.len(), 2);
         assert_eq!(pool.weights[1].1, 2);
@@ -6342,7 +7033,9 @@ mod tests {
             );
             search.evaluate_pool(&pool).unwrap().unwrap();
             assert_eq!(search.cells.variants[1], (2, 24.));
-            search.double_round(&mut pool, round).unwrap();
+            search
+                .double_round(&mut pool, round, search.opts.double)
+                .unwrap();
             assert_eq!(pool.weights.len(), 2);
             assert!((pool.weights[1].0 - 11.01).abs() < 1e-9);
             search.evaluate_pool(&pool).unwrap().unwrap();
@@ -6509,19 +7202,20 @@ mod tests {
         let inst = rectangles();
         let contest = Options::contest().deadline;
         for (threads, secs, seeds, total, symmetric) in [
-            (12, contest, 1, 5, 1),
+            (12, contest, 1, 5, 3),
             (12, SLOW_DEADLINE, 1, 10, 6),
-            (16, contest, 1, 7, 3),
+            (16, contest, 1, 7, 5),
             (16, SLOW_DEADLINE, 1, 14, 10),
             (8, SLOW_DEADLINE, 1, 6, 2), // Second server job on 16 threads.
-            (9, contest, 1, 4, 0),
+            (9, contest, 1, 4, 2),
             (9, SLOW_DEADLINE, 1, 8, 4),
-            (4, contest, 1, 4, 0),
-            (64, contest, 1, 20, 16),
+            (4, contest, 1, 2, 0),
+            (64, contest, 1, 18, 16),
             (12, SLOW_DEADLINE, 2, 10, 5),
-            (12, 219.99, 1, 5, 1),
-            (12, 220., 1, 10, 6),
-            (12, QUICK_DEADLINE, 1, 5, 1),
+            (12, 219.99, 1, 5, 3),
+            (12, 220., 1, 5, 1),
+            (12, 242., 1, 10, 6), // 172 s covers two ordinary contest budgets.
+            (12, QUICK_DEADLINE, 1, 5, 3),
         ] {
             let opts = Options {
                 threads,
@@ -7204,7 +7898,7 @@ mod tests {
         };
         cells.add(&inst, 1, cold.clone());
         search.cancel.store(true, Ordering::Release);
-        search.double_cells(&mut cells).unwrap();
+        search.double_cells(&mut cells, search.opts.double).unwrap();
         assert_eq!(JOBS.load(Ordering::SeqCst), 0);
         assert_eq!(cells.weights, [(10., 1)]);
         assert_eq!(cells.solutions.len(), 1);
@@ -7465,7 +8159,7 @@ mod tests {
                     placements: rotated(2).placements,
                 },
             );
-            search.double_cells(&mut cells).unwrap();
+            search.double_cells(&mut cells, search.opts.double).unwrap();
             let jobs = std::mem::take(&mut *JOBS.lock().unwrap());
             assert_eq!(jobs, if dispatch { vec![101] } else { vec![] });
             assert_eq!(cells.weights.len(), 1);
@@ -7869,7 +8563,7 @@ mod tests {
                     assert!((jobs[0].1 - 97.092).abs() < 1e-8);
                     assert_best(&inst, &best, 5, 489.04);
                     let winner = best.0.lock().unwrap();
-                    for set in winner.solution.placements.chunks_exact(2) {
+                    for set in winner.solution.placements.as_chunks::<2>().0 {
                         assert!((set[1].tx - set[0].tx - 87.).abs() < 1e-8);
                     }
                 }
