@@ -59,6 +59,18 @@ impl Cli {
             options.squeeze_secs = preset.squeeze_secs;
             options.double = preset.double;
             options.double_secs = preset.double_secs;
+            if ![
+                "period_secs",
+                "period_ends_secs",
+                "period_cell_budget",
+                "period_double",
+                "max_k",
+            ]
+            .into_iter()
+            .any(typed)
+            {
+                options.free_split = preset.free_split;
+            }
             if !typed("max_k") {
                 options.max_k = preset.max_k;
                 options.limited_max_k = preset.limited_max_k;
@@ -1165,6 +1177,34 @@ mod tests {
             };
             let settings = |o: Options| (o.symmetric_cells, o.tile_keep, o.squeeze_starts);
             assert_eq!(settings(parse(&[])), settings(Options::default()));
+            let preset = Options::timed(110.).unwrap();
+            assert!(preset.free_split.is_some());
+            for (flag, value) in [
+                ("--period-secs", "3"),
+                ("--period-ends-secs", "7"),
+                ("--period-cell-budget", "11"),
+                ("--period-double", "1"),
+                ("--max-k", "3"),
+            ] {
+                let opts = parse(&["--time", "110", flag, value]);
+                assert_eq!(opts.free_split, None, "{action} {flag}");
+                let mut expected = preset.clone();
+                expected.free_split = None;
+                match flag {
+                    "--period-secs" => expected.period_secs = 3.,
+                    "--period-ends-secs" => expected.period_ends_secs = 7.,
+                    "--period-cell-budget" => expected.period_cell_budget = Some(11.),
+                    "--period-double" => expected.period_double = 1,
+                    "--max-k" => {
+                        expected.max_k = 3;
+                        expected.limited_max_k = None;
+                    }
+                    _ => unreachable!(),
+                }
+                assert_eq!(format!("{opts:?}"), format!("{expected:?}"));
+            }
+            let other = parse(&["--time", "110", "--tile-keep", "2"]);
+            assert_eq!(other.free_split, preset.free_split);
             for secs in ["45", "110", "290"] {
                 let expected = Options::timed(secs.parse().unwrap()).unwrap();
                 let actual = parse(&["--time", secs]);

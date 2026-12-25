@@ -40,7 +40,7 @@ def run(tag, file, counts, jobs, args):
     if not src.exists():  # not one of the samples: take it from the public contest data
         import urllib.request
         tmp = out.parent / f"{tag}.tmp"
-        for wait in (5, 15, 45, 90, 0):  # the server refuses many starts at once (503)
+        for wait in (5, 15, 45, 90, 180, 300, 0):  # the server refuses many starts at once (503)
             try:
                 tmp.write_bytes(urllib.request.urlopen(f"https://raw.githubusercontent.com/miqua2308/ITHackathon/main/train/set_{file}.json", timeout=60).read()); break
             except OSError:

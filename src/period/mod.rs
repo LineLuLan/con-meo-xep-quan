@@ -589,6 +589,7 @@ struct Pack<'a> {
     clash: Vec<f64>,
     weight: Vec<f64>,
     scale: Vec<f64>,
+    pair_order: Vec<u32>,
     /// The same for the edge of the sheet.
     out: Vec<f64>,
     out_weight: Vec<f64>,
@@ -659,6 +660,7 @@ impl<'a> Pack<'a> {
             clash: vec![0.; n * n],
             weight: vec![1.; n * n],
             scale,
+            pair_order: (0..n as u32).collect(),
             out: vec![0.; n],
             out_weight: vec![1.; n],
             big,
@@ -778,10 +780,11 @@ impl<'a> Pack<'a> {
         let b = self.form(i).bounds(p);
         let mut sum = self.out_weight[i] * self.outside(i, &b);
         let (weight, scale) = (&self.weight[i * n..][..n], &self.scale[i * n..][..n]);
-        for j in 0..n {
+        for &j in &self.pair_order {
             if sum >= limit {
                 break;
             }
+            let j = j as usize;
             let v = self.pair(i, p, &b, j);
             if v > 0. {
                 sum += v * weight[j] * scale[j];
@@ -903,6 +906,14 @@ impl<'a> Pack<'a> {
 
     /// Move piece `i` to the best place found. False if none is better.
     fn relocate(&mut self, i: usize) -> bool {
+        // Try heavy pairs first so all probes of this piece can cut off sooner.
+        let row = i * self.kind.len();
+        let penalty = |j: u32| {
+            let k = row + j as usize;
+            self.weight[k] * self.scale[k]
+        };
+        self.pair_order
+            .sort_unstable_by(|&a, &b| penalty(b).total_cmp(&penalty(a)));
         let old = self.cost(i, &self.pose[i], f64::INFINITY);
         if old <= 0. {
             return false;
@@ -1877,6 +1888,57 @@ mod tests {
             radius: None,
             rot,
             verts: vec![[0., 0.], [w, 0.], [w, h], [0., h]],
+        }
+    }
+
+    #[test]
+    fn relocate_orders_every_pair_by_current_weight_and_scale() {
+        for cell in [true, false] {
+            for rot in [Rot::Free, Rot::List(vec![0., 180.])] {
+                let inst = Instance::new(900., 50., 1., vec![rectangle(60., 40., rot)]);
+                let Prepared { shapes, angles } = preflight(&inst).unwrap();
+                let clock = Clock {
+                    end: Instant::now() + Duration::from_secs(5),
+                    cancel: &AtomicBool::new(false),
+                };
+                let forms = [Form::new(&shapes[0], &angles[0], clock).unwrap()];
+                let stage = Search {
+                    inst: &inst,
+                    shapes: &shapes,
+                    forms: &forms,
+                    opts: &options(),
+                };
+                let p = Pose::new(0., inst.w / 2., 0.);
+                let free = if cell { 4 } else { 2 };
+                let mut pack = Pack::new(&stage, vec![(0, p); 4], free, cell, 300., 1);
+                assert_eq!(pack.pair_order, [0, 1, 2, 3]);
+                // Products [6, 2, 9, 4] then [2, 8, 1, 6]. Weight alone ranks
+                // index 3 first in both rows. End pieces 2 and 3 are frozen.
+                pack.weight[..8].copy_from_slice(&[3., 2., 1., 4., 2., 1., 1., 3.]);
+                pack.scale[..8].copy_from_slice(&[2., 1., 9., 1., 1., 8., 1., 2.]);
+                for (i, order) in [(0, [2, 0, 3, 1]), (1, [1, 3, 0, 2])] {
+                    pack.relocate(i);
+                    assert_eq!(pack.pair_order, order);
+                    let b = pack.form(i).bounds(&p);
+                    let term = |j| {
+                        let k = i * pack.kind.len() + j;
+                        pack.pair(i, &p, &b, j) * pack.weight[k] * pack.scale[k]
+                    };
+                    assert!(term(if cell { i } else { free }) > 0.);
+                    let outside = pack.out_weight[i] * pack.outside(i, &b);
+                    let natural = outside + (0..pack.kind.len()).map(term).sum::<f64>();
+                    let full = pack.cost(i, &p, f64::INFINITY);
+                    assert!((full - natural).abs() <= 1e-9 * natural);
+                    for limit in [0., natural * 0.5, natural * 1.01] {
+                        assert_eq!(pack.cost(i, &p, limit) < limit, natural < limit);
+                    }
+                    if i == 0 {
+                        // A cutoff inside the first heavy pair proves cost uses the order.
+                        let limit = outside + term(2) / 2.;
+                        assert_eq!(pack.cost(i, &p, limit), outside + term(2));
+                    }
+                }
+            }
         }
     }
 

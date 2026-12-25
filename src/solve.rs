@@ -109,6 +109,15 @@ pub struct Progress {
     pub best_n: usize,
 }
 
+/// Seconds for tiles, the repeating cell, both ends and squeeze on free rotation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FreeSplit {
+    pub cells: f64,
+    pub cell: f64,
+    pub ends: f64,
+    pub squeeze: f64,
+}
+
 #[derive(Clone, Debug, clap::Args)]
 pub struct Options {
     #[arg(skip)]
@@ -155,6 +164,8 @@ pub struct Options {
     /// Doubling levels to use with --period-cell-budget (0 to 4).
     #[arg(long, value_name = "N", default_value_t = Options::default().period_double)]
     pub period_double: usize,
+    #[arg(skip)]
+    pub free_split: Option<FreeSplit>,
     /// Seconds for symmetric wrap patterns and full sheets. Zero skips this stage.
     #[arg(long, value_name = "S", default_value_t = Options::default().weave_secs)]
     pub weave_secs: f64,
@@ -254,6 +265,7 @@ impl Default for Options {
             period_ends_secs: 12.,
             period_cell_budget: None,
             period_double: 0,
+            free_split: None,
             weave_secs: 0.,
             weave_share: 0.5,
             tile_keep: 1,
@@ -330,6 +342,13 @@ impl Options {
             opts.period_cell_budget = opts.period_cell_budget.map(|s| blend(9., s));
             opts.period_secs = blend(18., opts.period_secs);
             opts.period_ends_secs = blend(6., opts.period_ends_secs);
+            // Below 20 s the original split leaves more usable cell time.
+            opts.free_split = opts.free_split.filter(|_| secs >= 20.).map(|s| FreeSplit {
+                cells: blend(5., s.cells),
+                cell: blend(22., s.cell),
+                ends: blend(7., s.ends),
+                squeeze: blend(7., s.squeeze),
+            });
             if secs < 78. {
                 opts.double = QUICK_DOUBLE;
             }
@@ -340,6 +359,12 @@ impl Options {
             opts.period_cell_budget = opts.period_cell_budget.map(|s| blend(s, 60.));
             opts.period_secs = blend(opts.period_secs, 160.);
             opts.period_ends_secs = blend(opts.period_ends_secs, 20.);
+            opts.free_split = opts.free_split.map(|s| FreeSplit {
+                cells: blend(s.cells, 10.),
+                cell: blend(s.cell, 225.),
+                ends: blend(s.ends, 30.),
+                squeeze: blend(s.squeeze, 15.),
+            });
             let scale = secs / opts.deadline;
             opts.cell_budget = Some(CONTEST_CELL_BUDGET * scale);
             opts.squeeze_secs *= scale;
@@ -370,6 +395,14 @@ impl Options {
             period_secs: 64.,
             period_ends_secs: 12.,
             period_double: 0,
+            // At 110 s the cell beat blocks on 666 of 900 files and tied
+            // on the rest (2026-12-26). Limited angles can still favor blocks.
+            free_split: Some(FreeSplit {
+                cells: 8.,
+                cell: 74.,
+                ends: 14.,
+                squeeze: CONTEST_SQUEEZE_SECS,
+            }),
             race_secs: Some(0.),
             cell_budget: Some(CONTEST_CELL_BUDGET),
             symmetric_cells: SymmetricCells::Auto,
@@ -382,7 +415,18 @@ impl Options {
     fn period_schedule(&self, inst: &Instance) -> std::borrow::Cow<'_, Self> {
         let mut schedule = std::borrow::Cow::Borrowed(self);
         if self.period_secs > 0. && period::serves(inst) {
-            if let Some(seconds) = self.period_cell_budget {
+            if let Some(split) = self.free_split
+                && !inst.has_limits()
+            {
+                let local = schedule.to_mut();
+                local.cell_budget = Some(split.cells);
+                local.period_cell_budget = local.cell_budget;
+                local.period_secs = split.cell;
+                local.period_ends_secs = split.ends;
+                local.squeeze_secs = split.squeeze;
+                local.max_k = local.max_k.min(2);
+                local.double = 0;
+            } else if let Some(seconds) = self.period_cell_budget {
                 let local = schedule.to_mut();
                 local.cell_budget = Some(seconds);
                 local.double = self.period_double;
@@ -3253,7 +3297,17 @@ pub(crate) fn run_tracked(
     }
     let tail_budget = duration(opts.tail_secs)?;
     let lattice_budget = duration(opts.lattice_secs)?;
-    let squeeze_budget = duration(opts.squeeze_secs)?;
+    duration(opts.squeeze_secs)?;
+    if let Some(split) = opts.free_split {
+        for secs in [split.cells, split.cell, split.ends] {
+            if duration(secs)?.is_zero() {
+                return Err(
+                    "invalid time: free split tiles, cell and ends must be positive".into(),
+                );
+            }
+        }
+        duration(split.squeeze)?;
+    }
     if !opts.squeeze_max.is_finite() || opts.squeeze_max <= 0. || opts.squeeze_max > 1. {
         return Err("squeeze-max must be in (0, 1]".into());
     }
@@ -3269,6 +3323,7 @@ pub(crate) fn run_tracked(
     let schedule = opts.period_schedule(inst);
     let cannot_serve = opts.period_secs > 0. && schedule.period_secs == 0.;
     let opts = &*schedule;
+    let squeeze_budget = duration(opts.squeeze_secs)?;
     let cancel = Arc::new(AtomicBool::new(false));
     let attempt = Arc::new(Mutex::new(cancel.clone()));
     let mut search = Search {
@@ -4418,7 +4473,7 @@ mod tests {
         static JOBS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
         // Too short for a shelf with padding. The first strip predicts 50,000 sets.
         let inst = parse_instance(
-            r#"{"L":100,"W":0.5,"pieces":[{"id":"c","quantity":1,"radius":0.001}]}"#,
+            r#"{"L":100,"W":0.5,"pieces":[{"id":"c","quantity":1,"vertices":[[-0.001,-0.001],[0.001,-0.001],[0.001,0.001],[-0.001,0.001]]}]}"#,
         )
         .unwrap();
         let opts = Options {
@@ -5386,6 +5441,44 @@ mod tests {
     }
 
     #[test]
+    fn period_free_split_wins_a_checked_set() {
+        let inst = weave_fixture();
+        let mut opts = period_options();
+        opts.free_split = Some(FreeSplit {
+            cells: opts.cell_secs,
+            cell: opts.period_secs,
+            ends: opts.period_ends_secs,
+            squeeze: opts.squeeze_secs,
+        });
+        opts.squeeze_secs = 10.;
+        assert_eq!(opts.period_schedule(&inst).max_k, 1);
+        let out = solve(&inst, &opts).unwrap();
+        let at = |phase| out.trace.iter().find(|e| e.phase == phase).unwrap().n;
+        assert_eq!((at("cells_end"), at("period"), at("period_end")), (7, 8, 8));
+        assert_eq!(out.final_n, 8);
+        assert!(!out.trace.iter().any(|e| e.phase == "squeeze_end"));
+        let report = validate(&inst, &emit(&inst, &out.solution), Mode::Strict).unwrap();
+        assert_eq!((report.ne, report.n_valid), (0, 8));
+    }
+
+    #[test]
+    fn period_limited_weave_keeps_the_original_split() {
+        let mut inst = weave_fixture();
+        inst.set_rotation(0, crate::types::Rot::List(vec![0., 180.]));
+        assert!(period::serves(&inst));
+        for secs in [45., 110., 220., 290.] {
+            let raw = Options::timed(secs).unwrap();
+            let o = raw.period_schedule(&inst);
+            assert_eq!(o.cell_budget, raw.period_cell_budget);
+            assert_eq!(o.period_cell_budget, raw.period_cell_budget);
+            assert_eq!(o.period_secs, raw.period_secs);
+            assert_eq!(o.period_ends_secs, raw.period_ends_secs);
+            assert_eq!(o.squeeze_secs, raw.squeeze_secs);
+            assert_eq!((o.max_k, o.double), (raw.max_k, raw.period_double));
+        }
+    }
+
+    #[test]
     fn period_winner_refuses_invalid_or_missing_sets() {
         let inst = rectangles();
         let good = rotated(3).placements;
@@ -5499,15 +5592,146 @@ mod tests {
     }
 
     #[test]
+    fn period_free_presets_fit_and_blend() {
+        let inst = weave_fixture();
+        assert_eq!(Options::default().free_split, None);
+        for (secs, cells, cell, ends, squeeze) in [
+            (22.5, 2.5, 11., 3.5, 3.5),
+            (45., 5., 22., 7., 7.),
+            (77.5, 6.5, 48., 10.5, 8.5),
+            (110., 8., 74., 14., 10.),
+            (200., 9., 149.5, 22., 12.5),
+            (290., 10., 225., 30., 15.),
+            (300., 10., 225., 30., 15.),
+        ] {
+            let raw = Options::timed(secs).unwrap();
+            assert_eq!(
+                raw.free_split,
+                Some(FreeSplit {
+                    cells,
+                    cell,
+                    ends,
+                    squeeze
+                })
+            );
+        }
+        for secs in [45., 77.5, 110., 150., 200., 290., 300.] {
+            let raw = Options::timed(secs).unwrap();
+            let split = raw.free_split.unwrap();
+            let o = raw.period_schedule(&inst);
+            assert_eq!(o.cell_budget, Some(split.cells));
+            assert_eq!(o.period_cell_budget, o.cell_budget);
+            assert_eq!(
+                (o.period_secs, o.period_ends_secs),
+                (split.cell, split.ends)
+            );
+            assert_eq!(o.squeeze_secs, split.squeeze);
+            assert_eq!((o.max_k, o.double), (2, 0));
+            let total =
+                o.cell_budget.unwrap() + o.period_secs + o.period_ends_secs + o.squeeze_secs;
+            assert!(total + 3.5 <= secs, "{secs}");
+        }
+        for secs in [45., 110.] {
+            let a = Options::timed(secs - 0.01).unwrap().free_split.unwrap();
+            let b = Options::timed(secs + 0.01).unwrap().free_split.unwrap();
+            assert!((a.cells - b.cells).abs() < 0.1);
+            assert!((a.cell - b.cell).abs() < 0.1);
+            assert!((a.ends - b.ends).abs() < 0.1);
+            assert!((a.squeeze - b.squeeze).abs() < 0.1);
+        }
+    }
+
+    #[test]
+    fn period_short_free_presets_reserve_effective_squeeze() {
+        let inst = weave_fixture();
+        for secs in [10., 19.99] {
+            let raw = Options::timed(secs).unwrap();
+            assert_eq!(raw.free_split, None);
+            let o = raw.period_schedule(&inst);
+            assert_eq!(o.cell_budget, raw.period_cell_budget);
+            assert_eq!(
+                (o.period_secs, o.period_ends_secs),
+                (raw.period_secs, raw.period_ends_secs)
+            );
+            assert_eq!(
+                (o.squeeze_secs, o.double),
+                (raw.squeeze_secs, raw.period_double)
+            );
+        }
+        for secs in [20., 22.5] {
+            let raw = Options::timed(secs).unwrap();
+            let cells = raw.free_split.unwrap().cells;
+            let o = raw.period_schedule(&inst);
+            assert_ne!(o.squeeze_secs, raw.squeeze_secs);
+            let mut search = double_search(&inst, &o, solve_strip);
+            let start = Instant::now();
+            search.stop = cutoffs(start, Duration::from_secs_f64(o.deadline))
+                .unwrap()
+                .0;
+            let at = start + Duration::from_secs_f64(cells);
+            let b = search.period_budget(7, inst.n_max(), at).unwrap();
+            if secs == 22.5 {
+                assert!((b.cell_s - 9.862069).abs() < 1e-6);
+                assert!((b.cap_s - 3.137931).abs() < 1e-6);
+            }
+            let used = Duration::from_secs_f64(b.cell_s + b.cap_s + o.squeeze_secs);
+            assert!(used + PERIOD_CERT <= search.stop - at);
+        }
+    }
+
+    #[test]
+    fn period_validates_raw_squeeze_and_free_split_durations() {
+        let mut opts = Options {
+            deadline: 0.,
+            ..Options::contest()
+        };
+        let inst = weave_fixture();
+        let valid = opts.free_split.unwrap();
+        opts.squeeze_secs = f64::NAN;
+        assert!(solve(&inst, &opts).unwrap_err().contains("invalid time"));
+        opts.squeeze_secs = 0.;
+        for split in [
+            FreeSplit { cells: 0., ..valid },
+            FreeSplit { cell: -1., ..valid },
+            FreeSplit { ends: 0., ..valid },
+            FreeSplit {
+                cells: f64::MAX,
+                ..valid
+            },
+            FreeSplit {
+                cell: f64::NAN,
+                ..valid
+            },
+            FreeSplit {
+                ends: f64::INFINITY,
+                ..valid
+            },
+            FreeSplit {
+                squeeze: -1.,
+                ..valid
+            },
+        ] {
+            opts.free_split = Some(split);
+            assert!(solve(&inst, &opts).is_err(), "{split:?}");
+        }
+    }
+
+    #[test]
     fn period_contest_schedule_and_phase_order() {
         let mut inst = rectangles();
         let contest = Options::contest();
         let eligible = contest.period_schedule(&inst);
-        assert_eq!((eligible.cell_budget, eligible.double), (Some(20.), 0));
+        assert_eq!((eligible.cell_budget, eligible.double), (Some(8.), 0));
+        let mut limited = inst.clone();
+        limited.set_rotation(0, crate::types::Rot::List(vec![0., 180.]));
+        assert!(period::serves(&limited));
+        let served = contest.period_schedule(&limited);
+        assert_eq!((served.cell_budget, served.double), (Some(20.), 0));
         let opts = Options {
             threads: 2,
             lane_workers: 1,
             deadline: 8.,
+            free_split: None,
             period_cell_budget: Some(0.3),
             period_secs: 0.5,
             period_ends_secs: 0.2,
@@ -7047,6 +7271,54 @@ mod tests {
             assert_eq!(search.cells.weights, pool.weights);
         }
         assert_eq!(*SEEDS.lock().unwrap(), [10101, 20101]);
+    }
+
+    #[test]
+    fn period_effective_squeeze_runs_on_first_pass_and_rounds() {
+        let opts = Options {
+            deadline: 30.,
+            keep_going: true,
+            patience: Some(0.1),
+            period_secs: 1.,
+            squeeze_secs: 0.,
+            // Reserve all remaining time for squeeze so period cannot win first.
+            free_split: Some(FreeSplit {
+                cells: 1.,
+                cell: 1.,
+                ends: 1.,
+                squeeze: 30.,
+            }),
+            ..squeeze_options()
+        };
+        let mut inst = squeeze_sheet();
+        assert!(period::serves(&inst));
+        let first = Options {
+            keep_going: false,
+            ..opts.clone()
+        };
+        let out = run(&inst, &first, Instant::now(), loose_tile).unwrap();
+        assert!(out.trace.iter().any(|e| e.phase == "squeeze" && e.n == 4));
+
+        inst.l = 52.;
+        let opts = Options {
+            squeeze_max: 0.01,
+            ..opts
+        };
+        let out = run(&inst, &opts, Instant::now(), |inst, job| {
+            if job.seed == 1 {
+                return loose_tile(inst, job);
+            }
+            thread::sleep(Duration::from_millis(150));
+            Err("no new tile".into())
+        })
+        .unwrap();
+        assert_eq!(
+            out.trace
+                .iter()
+                .filter(|e| e.phase == "squeeze_end")
+                .count(),
+            2
+        );
     }
 
     #[test]

@@ -49,9 +49,11 @@ mod tests {
                 lane_workers: 1,
                 period_secs: 0.7,
                 period_ends_secs: 0.3,
+                period_cell_budget: Some(0.1),
                 squeeze_secs: 8.,
-                ..Default::default()
+                ..Options::contest()
             };
+            assert!(opts.free_split.is_some());
             BASE_PERIOD.set(false);
             let out = crate::solve::solve(&inst, &opts).unwrap();
             assert!(BASE_PERIOD.get());
@@ -652,6 +654,7 @@ fn bases(
             deadline: left.as_secs_f64(),
             race_secs: Some(0.),
             double: 0,
+            free_split: None,
             squeeze_secs: 0.,
             keep_going: false,
             reach_until: opts
@@ -663,6 +666,7 @@ fn bases(
         let base = run_tracked(&rect, &private, now, solve_strip, LiveLanes(live.0.clone()))?;
         #[cfg(test)]
         if base.trace.iter().any(|e| e.phase == "period_end") {
+            assert!(!base.trace.iter().any(|e| e.phase == "squeeze_end"));
             BASE_PERIOD.set(true);
         }
         let mut poses = base.solution.placements;

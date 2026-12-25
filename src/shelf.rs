@@ -144,6 +144,13 @@ pub fn solve_until(inst: &Instance, deadline: Option<Instant>) -> Solution {
         return Solution::default();
     }
     let pad = inst.gap + 0.001;
+    let upper = inst.n_max().min(u32::MAX as usize) as u32;
+    let shelf = solve_shelf(inst, pad, upper, deadline);
+    let shelf_n = shelf.placements.last().map_or(0, |p| p.set_id);
+    staggered(inst, pad, upper, shelf_n, deadline).unwrap_or(shelf)
+}
+
+fn solve_shelf(inst: &Instance, pad: f64, upper: u32, deadline: Option<Instant>) -> Solution {
     let mut rects = Vec::new();
     for (idx, p) in inst.types().iter().enumerate() {
         let Some(r) = rectangle(inst, idx, p) else {
@@ -154,7 +161,6 @@ pub fn solve_until(inst: &Instance, deadline: Option<Instant>) -> Solution {
     // In column-oriented FFDH the shelf height is along x. Sorting this
     // dimension first fixes each column's width at its first piece.
     rects.sort_by(|a, b| b.bounds.size()[0].total_cmp(&a.bounds.size()[0]));
-    let upper = inst.n_max().min(u32::MAX as usize) as u32;
     for n in (1..=upper).rev() {
         if deadline.is_some_and(|t| Instant::now() >= t) {
             break;
@@ -164,4 +170,86 @@ pub fn solve_until(inst: &Instance, deadline: Option<Instant>) -> Solution {
         }
     }
     Solution::default()
+}
+
+fn staggered(
+    inst: &Instance,
+    pad: f64,
+    upper: u32,
+    shelf_n: u32,
+    deadline: Option<Instant>,
+) -> Option<Solution> {
+    let expired = || deadline.is_some_and(|t| Instant::now() >= t);
+    let types = inst.types();
+    let r = types.first()?.radius?;
+    let [x, y] = [inst.l - 2. * r, inst.w - 2. * r];
+    // Up to 1e9 mm coordinates round by about 1e-7 mm, far less than the 0.001 mm
+    // in `pad`. Beyond that rounding could swallow the gap: keep the plain shelf.
+    if inst.l.max(inst.w) > 1e9 {
+        return None;
+    }
+    if x < 0. || y < 0. || types.iter().any(|p| p.radius != Some(r)) || shelf_n == upper {
+        return None;
+    }
+    let d = 2. * r + pad;
+    let mut best_count = 0;
+    let mut best = (0, 0., 0., 0., [0; 2]);
+    for rows in 1_usize.. {
+        if expired() {
+            return None;
+        }
+        let v = if rows == 1 { d } else { y / (rows - 1) as f64 };
+        if 2. * v < d {
+            break;
+        }
+        let rise = (v / d).min(1.);
+        let s = d * (2. * (1. - rise * rise).sqrt()).max(1.);
+        let shift = if v < d { s / 2. } else { 0. };
+        let slots = [x, x - shift].map(|width| ((width / s).floor() + 1.) as usize);
+        let pairs = (rows / 2).saturating_mul(slots[0].saturating_add(slots[1]));
+        let count = pairs.saturating_add(rows % 2 * slots[0]);
+        if count > best_count {
+            best_count = count;
+            best = (rows, v, s, shift, slots);
+        }
+    }
+    let q = types
+        .iter()
+        .try_fold(0_usize, |q, p| q.checked_add(p.qty as usize))?;
+    let n = best_count.checked_div(q)?.min(upper as usize);
+    if n <= shelf_n as usize || expired() {
+        return None;
+    }
+    let (rows, v, s, shift, slots) = best;
+    // Clamp coordinates if floating-point rounding moves a center past the edge.
+    let [right, top] = [inst.l, inst.w].map(|edge| {
+        let limit = edge - r;
+        if limit + r <= edge {
+            return limit;
+        }
+        limit.next_down()
+    });
+    let centers = (0..rows).flat_map(|row| {
+        let odd = row % 2;
+        let ty = (r + row as f64 * v).min(top);
+        (0..slots[odd]).map(move |col| ((r + odd as f64 * shift + col as f64 * s).min(right), ty))
+    });
+    let pieces = types
+        .iter()
+        .enumerate()
+        .flat_map(|(i, p)| std::iter::repeat_n(i, p.qty as usize));
+    let mut placements = Vec::with_capacity(n * q);
+    for (i, ((tx, ty), type_idx)) in centers.zip(pieces.cycle()).take(n * q).enumerate() {
+        if expired() {
+            return None;
+        }
+        placements.push(Placement {
+            set_id: (i / q) as u32 + 1,
+            type_idx,
+            theta: 0.,
+            tx,
+            ty,
+        });
+    }
+    Some(Solution { placements })
 }

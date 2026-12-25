@@ -3,15 +3,81 @@ use hpfn::{
     shelf::solve,
     validate::{Mode, validate},
 };
+use serde_json::json;
 
 #[test]
 fn circles_use_square_boxes_and_keep_complete_sets() {
     let i =
-        parse_instance(r#"{"L":23,"W":11,"pieces":[{"id":"C","quantity":2,"radius":5}]}"#).unwrap();
+        parse_instance(r#"{"L":23,"W":23,"pieces":[{"id":"C","quantity":2,"radius":5}]}"#).unwrap();
     let s = solve(&i);
     let r = validate(&i, &emit(&i, &s), Mode::Strict).unwrap();
-    assert_eq!((r.n_valid, r.ne), (1, 0));
+    assert_eq!((r.n_valid, r.ne), (2, 0));
     assert!((r.min_gap - 1.001).abs() < 1e-10);
+    assert_eq!(s.placements[1].tx, 5.);
+}
+
+#[test]
+fn staggered_rows_improve_complete_set_counts() {
+    for (l, w, radius, qty, expected) in [
+        (6000, 1500, 60, &[1][..], 686), // 14 rows of 49.
+        (6000, 1500, 110, &[1], 188),    // Eight rows alternating 24 and 23.
+        (20, 12, 2, &[1], 9),            // Three rows of three with widened spacing.
+        (23, 12, 2, &[2, 1], 3),         // Eleven circles fit, nine form complete sets.
+    ] {
+        let pieces: Vec<_> = qty
+            .iter()
+            .enumerate()
+            .map(|(id, q)| json!({"id":id.to_string(),"quantity":q,"radius":radius}))
+            .collect();
+        let i = parse_instance(&json!({"L":l,"W":w,"pieces":pieces}).to_string()).unwrap();
+        let s = solve(&i);
+        let r = validate(&i, &emit(&i, &s), Mode::Strict).unwrap();
+        assert_eq!(
+            (r.n_valid, r.ne),
+            (expected, 0),
+            "{l} x {w}, radius {radius}"
+        );
+        let ids: std::collections::BTreeSet<_> = s.placements.iter().map(|p| p.set_id).collect();
+        assert!(ids.into_iter().eq(1..=expected as u32));
+    }
+}
+
+#[test]
+fn rounding_at_extreme_radii_keeps_the_plain_shelf() {
+    // Rounding loses the 1 mm gap in 2r + gap at 2^53 and in the centers at 2^51.
+    for (r, l, w) in [
+        (2_f64.powi(53), 3.75 * 2_f64.powi(53), 3. * 2_f64.powi(53)),
+        (2_f64.powi(51), 8444249301319680., 6755399441055754.),
+    ] {
+        let i = parse_instance(
+            &json!({"L":l,"W":w,"pieces":[{"id":"C","quantity":1,"radius":r}]}).to_string(),
+        )
+        .unwrap();
+        assert!(solve(&i).placements.len() <= 1);
+    }
+}
+
+#[test]
+fn different_radii_and_mixed_shapes_keep_the_shelf_placements() {
+    let square = r#""vertices":[[0,0],[2,0],[2,2],[0,2]],"angles":[0]"#;
+    let step = 5.0009999999999994;
+    for (b, x, y) in [(r#""radius":1"#, 1., 1. + step), (square, 0., step)] {
+        let i = parse_instance(&format!(
+            r#"{{"L":14,"W":8,"pieces":[{{"id":"A","quantity":1,"radius":2}},{{"id":"B","quantity":1,{b}}}]}}"#
+        ))
+        .unwrap();
+        let s = solve(&i);
+        let r = validate(&i, &emit(&i, &s), Mode::Strict).unwrap();
+        assert_eq!((r.n_valid, r.ne), (2, 0));
+        let pose = |p: &hpfn::Placement| (p.set_id, p.type_idx, p.theta, p.tx, p.ty);
+        let expected = [
+            (1, 0, 0., 2., 2.),
+            (2, 0, 0., 2. + step, 2.),
+            (1, 1, 0., x, y),
+            (2, 1, 0., x + step, y),
+        ];
+        assert_eq!(s.placements.iter().map(pose).collect::<Vec<_>>(), expected);
+    }
 }
 
 #[test]
@@ -87,7 +153,8 @@ fn training_set_count() {
 
 #[test]
 fn expired_deadline_preserves_a_valid_empty_answer() {
-    let i = hpfn::io::read_instance("data/train/set_000000.json").unwrap();
+    let i =
+        parse_instance(r#"{"L":20,"W":12,"pieces":[{"id":"C","quantity":1,"radius":2}]}"#).unwrap();
     let s = hpfn::shelf::solve_until(&i, Some(std::time::Instant::now()));
     let report = validate(&i, &emit(&i, &s), Mode::Strict).unwrap();
     assert_eq!((report.n_total, report.ne), (0, 0));
